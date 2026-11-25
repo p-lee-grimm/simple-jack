@@ -957,6 +957,45 @@ $('open-connections').addEventListener('click', () => { location.hash = 'connect
 $('conn-close').addEventListener('click', closeConnections);
 $('connections').addEventListener('click', (e) => { if (e.target.id === 'connections') closeConnections(); });
 
+// ---------- публикации ----------
+
+async function openPublished() {
+  closeSidebar();
+  $('published').hidden = false;
+  const list = $('pub-list');
+  list.textContent = '';
+  let items;
+  try { items = await api('api/published'); } catch (e) { list.textContent = e.message; return; }
+  if (!items.length) { list.appendChild(h('div', 'muted small', 'Пока ничего не опубликовано.')); return; }
+  for (const p of items) {
+    const row = h('div', 'conn');
+    const info = h('div', 'conn-info');
+    const link = h('a', 'conn-title', p.title || p.name);
+    link.href = p.url; link.target = '_blank'; link.rel = 'noopener';
+    info.appendChild(link);
+    info.appendChild(h('div', 'conn-status small muted',
+      `${new Date(p.updated * 1000).toLocaleDateString('ru', { day: 'numeric', month: 'short' })} · просмотров ${p.hits || 0}`));
+    const copy = h('button', 'btn', 'Ссылка');
+    copy.type = 'button';
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(p.url); toast('Ссылка скопирована'); } catch (_) { prompt('Ссылка:', p.url); }
+    });
+    const del = h('button', 'btn danger', 'Снять');
+    del.type = 'button';
+    del.addEventListener('click', async () => {
+      if (!confirm(`Снять публикацию «${p.name}»? Ссылка перестанет открываться.`)) return;
+      try { await api(`api/published/${p.token}`, { method: 'DELETE' }); openPublished(); } catch (e) { toast(e.message); }
+    });
+    const btns = h('div', 'pub-btns');
+    btns.append(copy, del);
+    row.append(info, btns);
+    list.appendChild(row);
+  }
+}
+$('open-published').addEventListener('click', openPublished);
+$('pub-close').addEventListener('click', () => { $('published').hidden = true; });
+$('published').addEventListener('click', (e) => { if (e.target.id === 'published') e.target.hidden = true; });
+
 // ---------- переименование / удаление ----------
 
 async function renameConv() {

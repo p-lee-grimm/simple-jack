@@ -28,6 +28,7 @@ from src.claude.session_manager import session_manager
 from src.media.downloader import copy_to_workspace, resize_image_if_needed
 from src.utils.logger import setup_logger
 from src.connect import gateway, oauth
+from src.ops import publish
 from src.web import auth, live
 
 logger = setup_logger(__name__)
@@ -60,6 +61,8 @@ def _ip(request: web.Request) -> str:
 @web.middleware
 async def middleware(request: web.Request, handler):
     path = request.path
+    if path.startswith("/pub/"):  # публичные артефакты (/docs/<token> через nginx) — свои заголовки
+        return await handler(request)
     if path.startswith("/mcp/") or (path.startswith("/oauth/") and path.endswith("/callback")):
         # /mcp — шлюз для CLI (свой ключ запуска, только localhost);
         # callback — кросс-сайтовый возврат от сервиса, кука SameSite=Strict
@@ -171,6 +174,16 @@ async def list_conversations(request: web.Request):
             "running": bool(conv and conv.state == "running") or s.session_id in busy.telegram_busy,
         })
     return _json(out)
+
+
+async def published_list(request: web.Request):
+    return _json(publish.list_for(request["user"].user_id))
+
+
+async def published_revoke(request: web.Request):
+    if not publish.revoke(request["user"].user_id, request.match_info["token"]):
+        return _err("not found", 404)
+    return _json({"ok": True})
 
 
 async def search(request: web.Request):
@@ -544,6 +557,9 @@ def build_app() -> web.Application:
     r.add_get("/api/file", download)
     r.add_get("/api/usage", usage_report)
     r.add_get("/api/search", search)
+    r.add_get("/pub/{token}", publish.serve)
+    r.add_get("/api/published", published_list)
+    r.add_delete("/api/published/{token}", published_revoke)
     r.add_post("/api/transcribe", transcribe_audio)
     r.add_get("/sw.js", service_worker)
     r.add_get("/manifest.webmanifest", manifest)

@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="static/apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Claude">
-<link rel="stylesheet" href="static/style.css?v=7">
+<link rel="stylesheet" href="static/style.css?v=8">
 </head>
 <body>
 
@@ -45,6 +45,7 @@
     <input type="search" class="search" id="search" placeholder="Поиск по диалогам" autocomplete="off">
     <nav class="conv-list" id="conv-list"></nav>
     <button type="button" class="side-link" id="open-connections">🔌 Подключения</button>
+    <button type="button" class="side-link" id="open-published">🌐 Публикации</button>
     <button type="button" class="side-link" id="open-usage" hidden>📊 Использование</button>
     <button type="button" class="side-link" id="push-toggle" hidden>🔔 Включить уведомления</button>
     <div class="sidebar-foot">
@@ -107,6 +108,18 @@
   </div>
 </div>
 
+<div class="modal" id="published" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="pub-title">
+    <div class="modal-head">
+      <h2 id="pub-title">Публикации</h2>
+      <button type="button" class="icon-btn" id="pub-close" title="Закрыть">✕</button>
+    </div>
+    <p class="muted small">Файлы, открытые по ссылке a-maksimov.me/docs/…. Чтобы опубликовать — попроси
+      Claude: «опубликуй этот файл». Открыть может любой, у кого есть ссылка; поисковики их не видят.</p>
+    <div id="pub-list" class="conn-list"></div>
+  </div>
+</div>
+
 <div class="modal" id="usage" hidden>
   <div class="modal-card wide viz-root" role="dialog" aria-labelledby="usage-title">
     <div class="modal-head">
@@ -117,7 +130,7 @@
   </div>
 </div>
 
-<script src="static/app.js?v=8"></script>
+<script src="static/app.js?v=9"></script>
 <script src="static/usage.js?v=4"></script>
 </body>
 </html>

@@ -434,3 +434,6 @@ code { font-family: var(--mono); font-size: .88em; background: var(--code-bg); p
   width: auto; padding: 0 10px; color: #fff; background: var(--danger); font-size: 13px;
   font-variant-numeric: tabular-nums; border-radius: 18px; animation: pulse 1.2s ease-in-out infinite;
 }
+.pub-btns { display: flex; gap: 6px; flex-shrink: 0; }
+a.conn-title { color: var(--text); text-decoration: none; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+a.conn-title:hover { text-decoration: underline; }

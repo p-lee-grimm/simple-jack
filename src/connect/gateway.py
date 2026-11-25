@@ -28,7 +28,7 @@ from aiohttp import web
 from config.settings import settings
 from src.bot.users import UserProfile
 from src.connect import google_mcp, oauth
-from src.ops import reminders
+from src.ops import publish, reminders
 from src.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
@@ -113,7 +113,9 @@ async def open_run(user_id: int, profile: UserProfile, confirm: Optional[Confirm
 
 # Встроенные сервисы — есть у всех без подключения; подтверждений не спрашиваем:
 # трогают только данные самого пользователя в боте
-BUILTIN = {"reminders": "Напоминания"}
+BUILTIN = {"reminders": "Напоминания", "publish": "Публикации"}
+# …из них без подтверждений вообще; у остальных — по readOnlyHint, как у внешних
+NO_CONFIRM = {"reminders"}
 
 
 def _title(provider: str) -> str:
@@ -183,7 +185,7 @@ async def _check_call(run: Run, provider: str, msg: Dict[str, Any]) -> Optional[
     params = msg.get("params") or {}
     tool = params.get("name", "")
     args = params.get("arguments") or {}
-    if provider in BUILTIN or _readonly.get((run.user_id, provider), {}).get(tool) is True or tool in run.approved:
+    if provider in NO_CONFIRM or _readonly.get((run.user_id, provider), {}).get(tool) is True or tool in run.approved:
         return None
     if run.confirm is None:
         return "Это действие меняет данные, а подтвердить его здесь некому — отказано."
@@ -278,7 +280,8 @@ def _cache_tools(run: Run, provider: str, replies: List[Dict[str, Any]]) -> None
 # MCP-серверы, встроенные в шлюз: provider -> handle_rpc(http, token, msg, run)
 _LOCAL = {"google": lambda http, token, msg, run: google_mcp.handle_rpc(
               http, token, msg, (oauth.load_token(run.user_id, "google") or {}).get("scope")),
-          "reminders": reminders.handle_rpc}
+          "reminders": reminders.handle_rpc,
+          "publish": publish.handle_rpc}
 
 
 async def _local(run: Run, provider: str, msgs: List[Dict[str, Any]], first_id: Any, batch: bool) -> web.Response:
