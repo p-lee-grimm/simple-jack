@@ -28,3 +28,16 @@ async def acquire_for_telegram(session_id: str) -> bool:
 
 def release_telegram(session_id: str) -> None:
     telegram_busy.discard(session_id)
+
+
+# Веб показывает открытым вкладкам, что происходит в боте с этим диалогом:
+# web_notify(session_id, "user" | "done", message_dict_or_None)
+web_notify: Optional[Callable[[str, str, Optional[dict]], None]] = None
+
+
+def notify_web(session_id: str, kind: str, message: Optional[dict] = None) -> None:
+    if web_notify is not None:
+        try:
+            web_notify(session_id, kind, message)
+        except Exception:
+            pass

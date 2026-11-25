@@ -73,6 +73,10 @@ def _prune_downloads() -> None:
 _user_locks: Dict[int, asyncio.Lock] = {}
 
 
+# Тексты, присланные, пока Claude отвечал на прошлое: уйдут одним следующим ходом
+_queued_texts: Dict[int, List[str]] = {}
+
+
 def _get_user_lock(user_id: int) -> asyncio.Lock:
     """Get or create an asyncio lock for a specific user.
 
@@ -1232,12 +1236,18 @@ async def _handle_claude_request(
         session = session_manager.load_session(user_id, sid) or session
         continue_session = continue_session or len(session.messages) > 0
         await _send_web_recap(update.message, session)
+        # сообщение — в историю сразу, а не вместе с ответом: открытый веб покажет его тут же
+        session.add_message("user", user_message)
+        session_manager.save_session(session)
+        busy.notify_web(sid, "user", session.messages[-1])
         await _handle_claude_request_locked(
             update, status_message, stop_event, user_message, continue_session,
             user_id, session, empty_response_text,
         )
     finally:
         busy.release_telegram(sid)
+        last = session.messages[-1] if session.messages else None
+        busy.notify_web(sid, "done", last if last and last.get("role") == "assistant" else None)
 
 
 async def _handle_claude_request_locked(
@@ -1325,8 +1335,7 @@ async def _handle_claude_request_locked(
                 await _reply_with_retry(update.message, "🛑 Выполнение остановлено.")
             return
 
-        session.add_message("user", user_message)
-        session.add_message("assistant", response.text)
+        session.add_message("assistant", response.text)  # сообщение пользователя записано в начале
         session.extra["tg_synced"] = len(session.messages)
         session_manager.save_session(session)
 
@@ -1564,11 +1573,19 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     logger.info(f"Received message from user {user_id}: {user_message[:100]}...")
 
     user_lock = _get_user_lock(user_id)
-    if user_lock.locked():
-        await update.message.reply_text("⏳ Предыдущий запрос ещё выполняется, подождите...")
-        return
+    queued = user_lock.locked()
+    if queued:
+        # Claude ещё отвечает на прошлое: в бота дописать по ходу нельзя (CLI запускается
+        # на каждое сообщение), поэтому очередь — и все дописанные подряд тексты одним ходом
+        _queued_texts.setdefault(user_id, []).append(user_message)
+        await update.message.reply_text("📥 Принял — отвечу сразу после текущего ответа.")
 
     async with user_lock:
+        if queued:
+            texts = _queued_texts.pop(user_id, [])
+            if not texts:  # их уже забрал предыдущий ждущий
+                return
+            user_message = "\n\n".join(texts)
         await update.message.chat.send_action("typing")
         status_message, stop_event = await _start_processing(update, "⏳ Обрабатываю запрос...")
 
@@ -1599,9 +1616,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"Received photo from user {user_id}")
 
     user_lock = _get_user_lock(user_id)
-    if user_lock.locked():
-        await update.message.reply_text("⏳ Предыдущий запрос ещё выполняется, подождите...")
-        return
+    if user_lock.locked():  # ждём своей очереди, а не выбрасываем сообщение
+        await update.message.reply_text("📥 Принял — отвечу сразу после текущего ответа.")
 
     async with user_lock:
         await update.message.chat.send_action("typing")
@@ -1649,9 +1665,8 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"Received document from user {user_id}: {update.message.document.file_name}")
 
     user_lock = _get_user_lock(user_id)
-    if user_lock.locked():
-        await update.message.reply_text("⏳ Предыдущий запрос ещё выполняется, подождите...")
-        return
+    if user_lock.locked():  # ждём своей очереди, а не выбрасываем сообщение
+        await update.message.reply_text("📥 Принял — отвечу сразу после текущего ответа.")
 
     async with user_lock:
         await update.message.chat.send_action("typing")
@@ -1710,9 +1725,8 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("🎤 Голосовые пока не принимаю — напишите, пожалуйста, текстом.")
         return
     user_lock = _get_user_lock(user_id)
-    if user_lock.locked():
-        await msg.reply_text("⏳ Предыдущий запрос ещё выполняется, подождите...")
-        return
+    if user_lock.locked():  # ждём своей очереди, а не выбрасываем сообщение
+        await msg.reply_text("📥 Принял — отвечу сразу после текущего ответа.")
 
     async with user_lock:
         await msg.chat.send_action("typing")

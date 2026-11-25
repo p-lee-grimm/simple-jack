@@ -677,6 +677,24 @@ async def _release_for_telegram(sid: str) -> bool:
 busy.web_release = _release_for_telegram
 
 
+def _telegram_event(sid: str, kind: str, message: Optional[Dict[str, Any]]) -> None:
+    """Бот принял сообщение в этом диалоге / ответил — показать открытым вкладкам."""
+    conv = _convs.get(sid)
+    if conv is None or not conv.subscribers:
+        return
+    if kind == "user":
+        conv._emit({"type": "user", "message": render_message(message)})
+        conv._emit({"type": "tg_busy", "value": True, "started": time.time()})
+        return
+    if message:
+        conv._emit({"type": "flushed", "message": render_message(message)})
+    conv._emit({"type": "tg_busy", "value": False})
+    conv._emit({"type": "turn_end", "stopped": False})
+
+
+busy.web_notify = _telegram_event
+
+
 async def restart_idle(user_id: int) -> None:
     """Подключения пользователя изменились — простаивающие процессы закрыть,
     следующий ход поднимет процесс уже с новым набором MCP."""

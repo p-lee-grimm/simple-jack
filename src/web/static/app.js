@@ -388,9 +388,8 @@ function applySnapshot(s) {
   st.live = s.blocks || [];
   if (st.live.length) ensureLiveEl();
   for (const p of s.pending) addPending(p);
-  st.telegramBusy = s.telegram_busy;
-  setBanner(s.telegram_busy ? '✈ Этот диалог сейчас отвечает в Telegram — новые сообщения отсюда подождут.' : '');
   setState(s.state, s.activity, s.started);
+  setTgBusy(s.telegram_busy);
   st.stick = true;
   scrollDown(true);
   if (st.jumpTo != null) {
@@ -439,6 +438,7 @@ function handleEvent(ev) {
     case 'resolved': removePending(ev.id); break;
     case 'state': setState(ev.state, ev.activity, ev.started); break;
     case 'activity': setActivity(ev.activity); break;
+    case 'tg_busy': setTgBusy(ev.value, ev.started); break;
     case 'error': insertBeforeTyping(h('div', 'notice error', ev.text)); break;
     case 'turn_end':
       if (ev.stopped) insertBeforeTyping(h('div', 'notice', 'Остановлено'));
@@ -586,7 +586,7 @@ function setState(state, activity, started) {
   st.state = state;
   if (started !== undefined) st.started = started;
   const running = state === 'running';
-  $('stop').hidden = !running;
+  $('stop').hidden = !running || st.telegramBusy;
   $('input').placeholder = running ? 'Дописать — Claude учтёт по ходу…' : 'Напиши Claude…';
   const thread = $('thread');
   let typing = thread.querySelector(':scope > .typing');
@@ -618,6 +618,18 @@ function tick() {
   if (!t || !st.started) return;
   const s = Math.max(0, Math.floor(Date.now() / 1000 - st.started));
   t.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+// Диалог сейчас отвечает в боте: показать «генерирует» без кнопки «Стоп» (останавливать — там)
+function setTgBusy(on, started) {
+  st.telegramBusy = !!on;
+  setBanner(on ? '✈ Claude отвечает в Telegram — написать отсюда можно будет после ответа.' : '');
+  if (on) {
+    setState('running', 'отвечает в Telegram', started || Date.now() / 1000);
+  } else if (st.state === 'running' && !st.live.length && !st.pending.size) {
+    setState('idle', '');
+  }
+  $('stop').hidden = st.state !== 'running' || st.telegramBusy;
 }
 
 function setBanner(text) {
