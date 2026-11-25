@@ -1,0 +1,947 @@
+'use strict';
+// Веб-интерфейс к Claude из бота. Без сборки и зависимостей.
+// Сервер — src/web/server.py; живые обновления диалога — SSE (снимок + дельты).
+
+const $ = (id) => document.getElementById(id);
+const h = (tag, cls, text) => {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+};
+const esc = (s) => { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
+const isTouch = matchMedia('(pointer: coarse)').matches;
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
+  if (opts.body instanceof FormData) init.body = opts.body;
+  else if (opts.body !== undefined) {
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(opts.body);
+  }
+  const r = await fetch(path, init);
+  let data = null;
+  try { data = await r.json(); } catch (_) { /* пусто */ }
+  if (r.status === 401 && path !== 'api/login') { showLogin(); throw new Error('unauthorized'); }
+  if (!r.ok) throw new Error((data && data.error) || `Ошибка ${r.status}`);
+  return data;
+}
+
+// ---------- вход ----------
+
+const login = { emoji: [], code: [], len: 6, busy: false };
+
+async function showLogin() {
+  closeStream();
+  $('boot').hidden = true;
+  $('app').hidden = true;
+  $('login').hidden = false;
+  if (!login.emoji.length) {
+    const cfg = await api('api/config');
+    login.emoji = cfg.emoji;
+    login.len = cfg.codeLen;
+    const grid = $('emoji-grid');
+    cfg.emoji.forEach((e, i) => {
+      const b = h('button', 'emoji-key', e);
+      b.type = 'button';
+      b.addEventListener('click', () => pressEmoji(i));
+      grid.appendChild(b);
+    });
+  }
+  login.code = [];
+  renderSlots();
+}
+
+function renderSlots() {
+  const slots = $('otp-slots');
+  slots.textContent = '';
+  for (let i = 0; i < login.len; i++) {
+    const s = h('span', 'slot' + (i === login.code.length ? ' current' : ''));
+    s.textContent = i < login.code.length ? login.emoji[login.code[i]] : '';
+    slots.appendChild(s);
+  }
+}
+
+function pressEmoji(i) {
+  if (login.busy || login.code.length >= login.len) return;
+  $('login-error').textContent = '';
+  login.code.push(i);
+  renderSlots();
+  if (navigator.vibrate) navigator.vibrate(8);
+  if (login.code.length === login.len) submitCode();
+}
+
+async function submitCode() {
+  login.busy = true;
+  $('otp-slots').classList.add('checking');
+  try {
+    await api('api/login', { method: 'POST', body: { code: login.code } });
+    $('login').hidden = true;
+    await boot();
+  } catch (e) {
+    $('login-error').textContent = e.message;
+    $('otp-slots').classList.add('shake');
+    setTimeout(() => $('otp-slots').classList.remove('shake'), 500);
+    login.code = [];
+    renderSlots();
+  } finally {
+    login.busy = false;
+    $('otp-slots').classList.remove('checking');
+  }
+}
+
+$('otp-back').addEventListener('click', () => { login.code.pop(); renderSlots(); });
+$('otp-clear').addEventListener('click', () => { login.code = []; renderSlots(); });
+
+// ---------- состояние приложения ----------
+
+const st = {
+  me: null,
+  convs: [],
+  id: null,          // открытый диалог
+  es: null,          // EventSource
+  ready: null,       // промис первого снимка
+  state: 'idle',
+  activity: '',
+  started: null,
+  live: [],          // блоки текущего куска ответа
+  liveEl: null,
+  pending: new Map(),
+  attachments: [],
+  uploading: 0,
+  telegramBusy: false,
+  stick: true,
+};
+
+async function boot() {
+  try {
+    st.me = await api('api/me');
+  } catch (e) {
+    if (e.message !== 'unauthorized') { $('boot').textContent = e.message; }
+    return;
+  }
+  $('boot').hidden = true;
+  $('login').hidden = true;
+  $('app').hidden = false;
+  $('who').textContent = '@' + st.me.username;
+  fillSelect($('model'), st.me.models, st.me.model, 'модель: по умолч.');
+  fillSelect($('effort'), st.me.efforts, st.me.effort, 'effort: по умолч.');
+  $('empty-hint').textContent = st.me.is_owner
+    ? 'Те же диалоги, что в боте. Опасные действия Claude спросит здесь кнопками.'
+    : 'Те же диалоги, что в боте. Claude работает в твоей личной папке.';
+  await refreshConvs();
+  route();
+}
+
+function fillSelect(sel, values, current, defLabel) {
+  sel.textContent = '';
+  const def = h('option', null, defLabel);
+  def.value = '';
+  sel.appendChild(def);
+  for (const v of values) {
+    const o = h('option', null, v);
+    o.value = v;
+    sel.appendChild(o);
+  }
+  sel.value = current || '';
+}
+
+for (const key of ['model', 'effort']) {
+  $(key).addEventListener('change', async (ev) => {
+    try {
+      st.me = await api('api/prefs', { method: 'POST', body: { [key]: ev.target.value || null } });
+      if (st.state === 'running') toast('Применится со следующего ответа');
+    } catch (e) { toast(e.message); }
+  });
+}
+
+// ---------- список диалогов ----------
+
+async function refreshConvs() {
+  try { st.convs = await api('api/conversations'); } catch (_) { return; }
+  renderConvs();
+}
+
+function relTime(iso) {
+  const d = new Date(iso);
+  const diff = (Date.now() - d.getTime()) / 1000;
+  if (diff < 60) return 'сейчас';
+  if (diff < 3600) return `${Math.floor(diff / 60)} мин`;
+  if (diff < 86400 && d.getDate() === new Date().getDate()) return d.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+  return d.toLocaleDateString('ru', { day: 'numeric', month: 'short' });
+}
+
+function renderConvs() {
+  const list = $('conv-list');
+  list.textContent = '';
+  if (!st.convs.length) {
+    list.appendChild(h('div', 'conv-empty muted', 'Диалогов пока нет'));
+    return;
+  }
+  for (const c of st.convs) {
+    const a = h('a', 'conv' + (c.id === st.id ? ' active' : ''));
+    a.href = '#' + c.id;
+    const t = h('span', 'conv-title', c.title || 'Без названия');
+    const meta = h('span', 'conv-meta');
+    if (c.running) meta.appendChild(h('span', 'dot-running'));
+    meta.appendChild(document.createTextNode((c.source === 'web' ? '' : '✈ ') + relTime(c.updated)));
+    a.title = c.source === 'web' ? 'Последнее сообщение — из веба' : 'Последнее сообщение — из Telegram';
+    a.append(t, meta);
+    a.addEventListener('click', () => closeSidebar());
+    list.appendChild(a);
+  }
+}
+
+setInterval(() => { if (!document.hidden && st.me) refreshConvs(); }, 15000);
+
+// ---------- маршрутизация ----------
+
+window.addEventListener('hashchange', route);
+
+function route() {
+  const id = location.hash.slice(1);
+  if (id === 'connections') {
+    openConnections();
+    if (!st.es && st.id === null) newConv();
+    return;
+  }
+  $('connections').hidden = true;
+  if (id === st.id && st.es) return;
+  if (id) openConv(id); else newConv();
+}
+
+function newConv() {
+  closeStream();
+  st.id = null;
+  resetLive();
+  $('thread').textContent = '';
+  $('empty').hidden = false;
+  $('title').textContent = 'Новый диалог';
+  $('rename').hidden = $('delete').hidden = true;
+  setBanner('');
+  setState('idle', '');
+  renderConvs();
+  if (!isTouch) $('input').focus();
+}
+
+$('new-chat').addEventListener('click', () => {
+  closeSidebar();
+  if (location.hash) location.hash = ''; else newConv();
+});
+
+function closeStream() {
+  if (st.es) { st.es.close(); st.es = null; }
+}
+
+function openConv(id) {
+  closeStream();
+  st.id = id;
+  resetLive();
+  $('empty').hidden = true;
+  $('thread').textContent = '';
+  $('rename').hidden = $('delete').hidden = false;
+  renderConvs();
+  let resolveReady;
+  st.ready = new Promise((r) => { resolveReady = r; });
+  const es = new EventSource(`api/conversations/${encodeURIComponent(id)}/events`);
+  st.es = es;
+  let failures = 0;
+  es.onmessage = (m) => {
+    failures = 0;
+    const ev = JSON.parse(m.data);
+    if (ev.type === 'snapshot') { applySnapshot(ev); resolveReady(); } else handleEvent(ev);
+  };
+  es.onerror = async () => {
+    if (es !== st.es) return;
+    failures++;
+    if (failures >= 2) {
+      // 401/404 EventSource не различает — спросим сервер явно
+      try {
+        await api('api/me');
+        if (es.readyState === EventSource.CLOSED) {
+          if (!st.convs.some((c) => c.id === id)) { toast('Диалог не найден'); location.hash = ''; }
+          else setTimeout(() => { if (st.id === id) openConv(id); }, 2000);
+        }
+      } catch (_) { /* showLogin уже вызван */ }
+    }
+  };
+}
+
+// ---------- отрисовка диалога ----------
+
+function resetLive() {
+  st.live = [];
+  st.liveEl = null;
+  st.pending.clear();
+}
+
+function applySnapshot(s) {
+  const thread = $('thread');
+  thread.textContent = '';
+  resetLive();
+  $('title').textContent = s.title || 'Диалог';
+  for (const m of s.messages) thread.appendChild(renderMessage(m));
+  st.live = s.blocks || [];
+  if (st.live.length) ensureLiveEl();
+  for (const p of s.pending) addPending(p);
+  st.telegramBusy = s.telegram_busy;
+  setBanner(s.telegram_busy ? '✈ Этот диалог сейчас отвечает в Telegram — новые сообщения отсюда подождут.' : '');
+  setState(s.state, s.activity, s.started);
+  st.stick = true;
+  scrollDown(true);
+}
+
+function handleEvent(ev) {
+  switch (ev.type) {
+    case 'delta': {
+      const el = ensureLiveEl();
+      let last = st.live[st.live.length - 1];
+      if (!last || last.type !== 'text') { last = { type: 'text', text: '' }; st.live.push(last); }
+      last.text += ev.text;
+      scheduleLiveRender(el);
+      break;
+    }
+    case 'tool':
+      st.live.push(ev.block);
+      renderLive(ensureLiveEl());
+      break;
+    case 'tool_result': {
+      const b = st.live.find((x) => x.id === ev.id);
+      if (b) { b.result = ev.result; b.is_error = ev.is_error; renderLive(ensureLiveEl()); }
+      break;
+    }
+    case 'flushed': {
+      const el = renderMessage(ev.message);
+      if (st.liveEl) st.liveEl.replaceWith(el); else insertBeforeTyping(el);
+      st.live = [];
+      st.liveEl = null;
+      break;
+    }
+    case 'user':
+      insertBeforeTyping(renderMessage(ev.message));
+      st.stick = true;
+      break;
+    case 'pending': addPending(ev.item); break;
+    case 'resolved': removePending(ev.id); break;
+    case 'state': setState(ev.state, ev.activity, ev.started); break;
+    case 'activity': setActivity(ev.activity); break;
+    case 'error': insertBeforeTyping(h('div', 'notice error', ev.text)); break;
+    case 'turn_end':
+      if (ev.stopped) insertBeforeTyping(h('div', 'notice', 'Остановлено'));
+      refreshConvs();
+      break;
+  }
+  scrollDown();
+}
+
+// Порядок в ленте: история → живой кусок ответа → карточки разрешений → «генерирует…»
+function insertBeforeTyping(el) {
+  const thread = $('thread');
+  const anchor = thread.querySelector(':scope > .pending-card, :scope > .typing');
+  if (anchor) thread.insertBefore(el, anchor); else thread.appendChild(el);
+}
+
+function ensureLiveEl() {
+  if (!st.liveEl) {
+    st.liveEl = h('div', 'msg assistant');
+    insertBeforeTyping(st.liveEl);
+    renderLive(st.liveEl);
+  }
+  return st.liveEl;
+}
+
+let liveRaf = 0;
+function scheduleLiveRender(el) {
+  if (liveRaf) return;
+  liveRaf = requestAnimationFrame(() => { liveRaf = 0; renderLive(el); scrollDown(); });
+}
+
+function renderLive(el) {
+  // перерисовываем только последний текстовый блок, если структура не менялась
+  const n = st.live.length;
+  if (el.childElementCount === n && n && st.live[n - 1].type === 'text') {
+    el.lastElementChild.innerHTML = md(st.live[n - 1].text);
+    return;
+  }
+  el.textContent = '';
+  for (const b of st.live) el.appendChild(renderBlock(b));
+}
+
+function renderBlock(b) {
+  if (b.type === 'text') {
+    const d = h('div', 'md');
+    d.innerHTML = md(b.text);
+    return d;
+  }
+  const det = h('details', 'tool' + (b.is_error ? ' failed' : '') + (b.result === undefined ? ' running' : ''));
+  const sum = h('summary');
+  sum.appendChild(h('span', 'tool-icon', toolIcon(b.name)));
+  sum.appendChild(h('span', 'tool-name', b.name));
+  if (b.summary) sum.appendChild(h('span', 'tool-sum', b.summary));
+  det.appendChild(sum);
+  if (b.detail) det.appendChild(h('pre', 'tool-detail', b.detail));
+  if (b.result) det.appendChild(h('pre', 'tool-result', b.result));
+  return det;
+}
+
+function toolIcon(name) {
+  return ({ Bash: '⌘', Read: '📄', Write: '✏️', Edit: '✏️', Glob: '🔍', Grep: '🔍', WebSearch: '🌐',
+    WebFetch: '🌐', Task: '📦', Agent: '📦', TodoWrite: '☑', AskUserQuestion: '❓' })[name] || '🔧';
+}
+
+function fileUrl(path) { return 'api/file?path=' + encodeURIComponent(path); }
+const IMG_RE = /\.(png|jpe?g|gif|webp)$/i;
+
+function renderMessage(m) {
+  if (m.role === 'user') {
+    const wrap = h('div', 'msg user');
+    const bubble = h('div', 'bubble');
+    if (m.attachments && m.attachments.length) {
+      const att = h('div', 'msg-att');
+      for (const a of m.attachments) {
+        if (a.is_image) {
+          const img = h('img');
+          img.src = fileUrl(a.path);
+          img.alt = a.name;
+          img.loading = 'lazy';
+          const link = h('a');
+          link.href = fileUrl(a.path);
+          link.target = '_blank';
+          link.appendChild(img);
+          att.appendChild(link);
+        } else att.appendChild(fileChip(a.path, a.name));
+      }
+      bubble.appendChild(att);
+    }
+    if (m.text) bubble.appendChild(h('div', 'user-text', m.text));
+    wrap.appendChild(bubble);
+    const meta = h('div', 'msg-meta');
+    if (m.source === 'telegram') meta.appendChild(h('span', null, '✈ из Telegram'));
+    if (m.injected) meta.appendChild(h('span', null, 'дописано по ходу'));
+    if (meta.childElementCount) wrap.appendChild(meta);
+    return wrap;
+  }
+  const el = h('div', 'msg assistant');
+  const blocks = m.blocks && m.blocks.length ? m.blocks : [{ type: 'text', text: m.text || '' }];
+  for (const b of blocks) el.appendChild(renderBlock(b));
+  if (m.files && m.files.length) {
+    const f = h('div', 'files');
+    f.appendChild(h('div', 'files-title muted', 'Файлы'));
+    for (const p of m.files) f.appendChild(fileChip(p, p.split('/').pop()));
+    el.appendChild(f);
+  }
+  const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
+  if (text) {
+    const actions = h('div', 'msg-actions');
+    const copy = h('button', 'btn-ghost small', 'Копировать');
+    copy.type = 'button';
+    copy.addEventListener('click', () => copyText(text, copy));
+    actions.appendChild(copy);
+    if (m.source === 'telegram') actions.appendChild(h('span', 'muted small', '✈ из Telegram'));
+    el.appendChild(actions);
+  }
+  return el;
+}
+
+function fileChip(path, name) {
+  const a = h('a', 'file-chip');
+  a.href = fileUrl(path);
+  if (!IMG_RE.test(name)) a.setAttribute('download', name);
+  else a.target = '_blank';
+  a.append(h('span', null, IMG_RE.test(name) ? '🖼' : '📎'), h('span', 'file-name', name));
+  return a;
+}
+
+async function copyText(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = 'Скопировано';
+  } catch (_) { btn.textContent = 'Не вышло'; }
+  setTimeout(() => { btn.textContent = 'Копировать'; }, 1500);
+}
+
+// ---------- состояние «генерирует» ----------
+
+let timerId = 0;
+
+function setState(state, activity, started) {
+  st.state = state;
+  if (started !== undefined) st.started = started;
+  const running = state === 'running';
+  $('stop').hidden = !running;
+  $('input').placeholder = running ? 'Дописать — Claude учтёт по ходу…' : 'Напиши Claude…';
+  const thread = $('thread');
+  let typing = thread.querySelector(':scope > .typing');
+  if (running) {
+    if (!typing) {
+      typing = h('div', 'typing');
+      typing.append(h('span', 'dots'), h('span', 'typing-text'), h('span', 'typing-time'));
+      thread.appendChild(typing);
+    }
+    setActivity(activity);
+    if (!timerId) timerId = setInterval(tick, 1000);
+    tick();
+  } else {
+    if (typing) typing.remove();
+    clearInterval(timerId);
+    timerId = 0;
+  }
+  updateSend();
+}
+
+function setActivity(text) {
+  st.activity = text;
+  const t = $('thread').querySelector(':scope > .typing .typing-text');
+  if (t) t.textContent = 'Claude генерирует ответ' + (text ? ' · ' + text : '…');
+}
+
+function tick() {
+  const t = $('thread').querySelector(':scope > .typing .typing-time');
+  if (!t || !st.started) return;
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - st.started));
+  t.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function setBanner(text) {
+  $('banner').hidden = !text;
+  $('banner').textContent = text;
+}
+
+// ---------- разрешения и вопросы ----------
+
+function addPending(item) {
+  if (st.pending.has(item.id)) return;
+  const card = item.kind === 'permission' ? permissionCard(item) : questionCard(item);
+  card.dataset.id = item.id;
+  st.pending.set(item.id, card);
+  const typing = $('thread').querySelector(':scope > .typing');
+  if (typing) $('thread').insertBefore(card, typing); else $('thread').appendChild(card);
+  st.stick = true;
+  scrollDown();
+  if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+    new Notification('Claude ждёт ответа', { body: item.kind === 'permission' ? `${item.tool}: ${item.summary}` : 'Вопрос в диалоге' });
+  }
+}
+
+function removePending(id) {
+  const card = st.pending.get(id);
+  if (card) card.remove();
+  st.pending.delete(id);
+}
+
+async function resolvePending(id, value, card) {
+  card.querySelectorAll('button, input').forEach((b) => { b.disabled = true; });
+  try {
+    await api(`api/conversations/${encodeURIComponent(st.id)}/resolve`, { method: 'POST', body: { id, value } });
+  } catch (e) {
+    toast(e.message);
+    card.querySelectorAll('button, input').forEach((b) => { b.disabled = false; });
+  }
+}
+
+function permissionCard(item) {
+  const card = h('div', 'pending-card');
+  card.appendChild(h('div', 'pc-title', '🔐 Claude просит разрешение'));
+  const tool = h('div', 'pc-tool');
+  tool.append(h('b', null, item.tool), document.createTextNode(item.summary ? ' · ' + item.summary : ''));
+  card.appendChild(tool);
+  if (item.detail) card.appendChild(h('pre', 'tool-detail', item.detail));
+  const row = h('div', 'pc-buttons');
+  const levels = item.levels || ['once', 'session', 'always', 'deny'];
+  for (const [value, label, cls] of [['once', 'Разрешить', 'primary'], ['session', 'Для этого диалога', ''],
+    ['always', 'Всегда', ''], ['deny', 'Отклонить', 'danger']]) {
+    if (!levels.includes(value)) continue;
+    const b = h('button', 'btn ' + cls, label);
+    b.type = 'button';
+    b.addEventListener('click', () => resolvePending(item.id, value, card));
+    row.appendChild(b);
+  }
+  card.appendChild(row);
+  return card;
+}
+
+function questionCard(item) {
+  const card = h('div', 'pending-card question');
+  card.appendChild(h('div', 'pc-title', '❓ Claude спрашивает'));
+  const answers = {};
+  const qs = item.questions || [];
+  const submit = h('button', 'btn primary', 'Ответить');
+  submit.type = 'button';
+  const check = () => { submit.disabled = qs.some((q) => !answers[q.question]); };
+  qs.forEach((q, qi) => {
+    const box = h('div', 'q');
+    if (q.header) box.appendChild(h('div', 'q-header', q.header));
+    box.appendChild(h('div', 'q-text', q.question));
+    const opts = h('div', 'q-opts');
+    const picked = new Set();
+    const other = h('input', 'q-other');
+    other.placeholder = 'Свой ответ…';
+    const sync = () => {
+      const vals = [...picked];
+      if (other.value.trim()) vals.push(other.value.trim());
+      answers[q.question] = vals.join(', ');
+      check();
+    };
+    (q.options || []).forEach((o, oi) => {
+      const b = h('button', 'opt');
+      b.type = 'button';
+      b.appendChild(h('span', 'opt-label', o.label));
+      if (o.description) b.appendChild(h('span', 'opt-desc', o.description));
+      b.addEventListener('click', () => {
+        if (q.multiSelect) {
+          if (picked.has(o.label)) picked.delete(o.label); else picked.add(o.label);
+          b.classList.toggle('on', picked.has(o.label));
+        } else {
+          picked.clear();
+          picked.add(o.label);
+          other.value = '';
+          opts.querySelectorAll('.opt').forEach((x) => x.classList.remove('on'));
+          b.classList.add('on');
+        }
+        sync();
+        if (!q.multiSelect && qs.length === 1) resolvePending(item.id, { ...answers }, card);
+      });
+      opts.appendChild(b);
+    });
+    other.addEventListener('input', () => {
+      if (!q.multiSelect && other.value.trim()) { picked.clear(); opts.querySelectorAll('.opt').forEach((x) => x.classList.remove('on')); }
+      sync();
+    });
+    other.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !submit.disabled) { e.preventDefault(); submit.click(); } });
+    box.append(opts, other);
+    card.appendChild(box);
+    void qi;
+  });
+  const row = h('div', 'pc-buttons');
+  submit.addEventListener('click', () => resolvePending(item.id, { ...answers }, card));
+  const skip = h('button', 'btn', 'Не отвечать');
+  skip.type = 'button';
+  skip.addEventListener('click', () => resolvePending(item.id, null, card));
+  row.append(submit, skip);
+  card.appendChild(row);
+  check();
+  return card;
+}
+
+// ---------- отправка ----------
+
+const input = $('input');
+
+function autosize() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
+}
+input.addEventListener('input', () => { autosize(); updateSend(); });
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !isTouch && !e.isComposing) {
+    e.preventDefault();
+    $('composer').requestSubmit();
+  }
+});
+
+function updateSend() {
+  const has = input.value.trim() || st.attachments.length;
+  $('send').disabled = !has || st.uploading > 0;
+}
+
+$('composer').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = input.value;
+  const attachments = st.attachments.slice();
+  if ((!text.trim() && !attachments.length) || st.uploading) return;
+  $('send').disabled = true;
+  try {
+    if (!st.id) {
+      const c = await api('api/conversations', { method: 'POST' });
+      location.hash = c.id;  // → route() → openConv()
+      if (st.id !== c.id) openConv(c.id);
+    }
+    await st.ready;
+    input.value = '';
+    st.attachments = [];
+    renderAttachments();
+    autosize();
+    await api(`api/conversations/${encodeURIComponent(st.id)}/messages`, { method: 'POST', body: { text, attachments } });
+    if (!st.me.asked && 'Notification' in window && Notification.permission === 'default') {
+      st.me.asked = true;
+      Notification.requestPermission();
+    }
+    refreshConvs();
+  } catch (err) {
+    if (!input.value) { input.value = text; st.attachments = attachments; renderAttachments(); autosize(); }
+    toast(err.message);
+  } finally {
+    updateSend();
+  }
+});
+
+$('stop').addEventListener('click', async () => {
+  if (!st.id) return;
+  setActivity('Останавливаю…');
+  try { await api(`api/conversations/${encodeURIComponent(st.id)}/stop`, { method: 'POST' }); } catch (e) { toast(e.message); }
+});
+
+// ---------- вложения ----------
+
+$('attach').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', (e) => { for (const f of e.target.files) uploadFile(f); e.target.value = ''; });
+
+input.addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (!files.length) return;
+  e.preventDefault();
+  for (const f of files) {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const ext = (f.type.split('/')[1] || 'bin').replace('jpeg', 'jpg');
+    uploadFile(f.name && f.name !== 'image.png' ? f : new File([f], `paste-${stamp}.${ext}`, { type: f.type }));
+  }
+});
+
+let dragDepth = 0;
+const main = $('main');
+main.addEventListener('dragenter', (e) => { if (e.dataTransfer.types.includes('Files')) { dragDepth++; $('drop').hidden = false; } });
+main.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('drop').hidden = true; } });
+main.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); });
+main.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  $('drop').hidden = true;
+  for (const f of e.dataTransfer.files) uploadFile(f);
+});
+
+async function uploadFile(file) {
+  const chip = { name: file.name, progress: true, preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null };
+  st.attachments.push(chip);
+  st.uploading++;
+  renderAttachments();
+  updateSend();
+  try {
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    const res = await api('api/upload', { method: 'POST', body: fd });
+    Object.assign(chip, res, { progress: false });
+  } catch (e) {
+    st.attachments = st.attachments.filter((a) => a !== chip);
+    toast(`${file.name}: ${e.message}`);
+  } finally {
+    st.uploading--;
+    renderAttachments();
+    updateSend();
+  }
+}
+
+function renderAttachments() {
+  const box = $('attachments');
+  box.textContent = '';
+  for (const a of st.attachments) {
+    const c = h('div', 'att' + (a.progress ? ' loading' : ''));
+    if (a.preview) { const img = h('img'); img.src = a.preview; img.alt = ''; c.appendChild(img); }
+    else c.appendChild(h('span', 'att-icon', '📎'));
+    c.appendChild(h('span', 'att-name', a.name));
+    const x = h('button', 'att-x', '✕');
+    x.type = 'button';
+    x.title = 'Убрать';
+    x.addEventListener('click', () => { st.attachments = st.attachments.filter((b) => b !== a); renderAttachments(); updateSend(); });
+    c.appendChild(x);
+    box.appendChild(c);
+  }
+}
+
+// ---------- подключения ----------
+
+async function openConnections() {
+  closeSidebar();
+  $('connections').hidden = false;
+  const list = $('conn-list');
+  list.textContent = '';
+  list.appendChild(h('div', 'muted small', 'Загружаю…'));
+  let items;
+  try { items = await api('api/connections'); } catch (e) { list.textContent = e.message; return; }
+  list.textContent = '';
+  for (const c of items) {
+    const row = h('div', 'conn');
+    const info = h('div', 'conn-info');
+    info.appendChild(h('div', 'conn-title', c.title));
+    let status = c.connected ? 'Подключено' + (c.account ? ` · ${c.account}` : '') : c.description;
+    if (c.broken) status = 'Доступ истёк — переподключи';
+    info.appendChild(h('div', 'conn-status small ' + (c.broken ? 'bad' : c.connected ? 'good' : 'muted'), status));
+    row.appendChild(info);
+    const btn = h('button', 'btn ' + (c.connected && !c.broken ? '' : 'primary'),
+      c.broken ? 'Переподключить' : c.connected ? 'Отключить' : 'Подключить');
+    btn.type = 'button';
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        if (c.connected && !c.broken) {
+          if (!confirm(`Отключить ${c.title}? Claude перестанет его видеть.`)) { btn.disabled = false; return; }
+          await api(`api/connections/${c.key}/disconnect`, { method: 'POST' });
+          openConnections();
+        } else {
+          const r = await api(`api/connections/${c.key}/start`, { method: 'POST' });
+          location.href = r.url;
+        }
+      } catch (e) { toast(e.message); btn.disabled = false; }
+    });
+    row.appendChild(btn);
+    list.appendChild(row);
+  }
+}
+
+function closeConnections() {
+  $('connections').hidden = true;
+  if (location.hash === '#connections') history.replaceState(null, '', st.id ? '#' + st.id : location.pathname);
+}
+$('open-connections').addEventListener('click', () => { location.hash = 'connections'; });
+$('conn-close').addEventListener('click', closeConnections);
+$('connections').addEventListener('click', (e) => { if (e.target.id === 'connections') closeConnections(); });
+
+// ---------- переименование / удаление ----------
+
+async function renameConv() {
+  if (!st.id) return;
+  const title = prompt('Название диалога (пусто — по первому сообщению):', $('title').textContent);
+  if (title === null) return;
+  try {
+    const r = await api(`api/conversations/${encodeURIComponent(st.id)}`, { method: 'PATCH', body: { title } });
+    $('title').textContent = r.title;
+    refreshConvs();
+  } catch (e) { toast(e.message); }
+}
+$('rename').addEventListener('click', renameConv);
+$('title').addEventListener('click', renameConv);
+
+$('delete').addEventListener('click', async () => {
+  if (!st.id || !confirm('Удалить диалог? В боте он тоже пропадёт.')) return;
+  try {
+    await api(`api/conversations/${encodeURIComponent(st.id)}`, { method: 'DELETE' });
+    location.hash = '';
+    refreshConvs();
+  } catch (e) { toast(e.message); }
+});
+
+$('logout').addEventListener('click', async () => {
+  try { await api('api/logout', { method: 'POST' }); } catch (_) { /* всё равно на вход */ }
+  st.me = null;
+  showLogin();
+});
+
+// ---------- боковая панель, прокрутка, тосты ----------
+
+function closeSidebar() { document.body.classList.remove('sidebar-open'); }
+$('sidebar-open').addEventListener('click', () => document.body.classList.add('sidebar-open'));
+$('sidebar-close').addEventListener('click', closeSidebar);
+$('scrim').addEventListener('click', closeSidebar);
+
+const scroller = $('scroll');
+scroller.addEventListener('scroll', () => {
+  const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  st.stick = gap < 80;
+  $('to-bottom').hidden = st.stick;
+});
+$('to-bottom').addEventListener('click', () => { st.stick = true; scrollDown(true); });
+
+function scrollDown(force) {
+  if (force || st.stick) scroller.scrollTop = scroller.scrollHeight;
+}
+
+let toastEl = null;
+function toast(text) {
+  if (!toastEl) { toastEl = h('div', 'toast'); document.body.appendChild(toastEl); }
+  toastEl.textContent = text;
+  toastEl.classList.add('show');
+  clearTimeout(toastEl._t);
+  toastEl._t = setTimeout(() => toastEl.classList.remove('show'), 3500);
+}
+
+// ---------- Markdown (свой, маленький; всё экранируется до разметки) ----------
+
+function md(src) {
+  const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+  let para = [];
+  const flush = () => { if (para.length) { out.push('<p>' + inline(para.join('\n')).replace(/\n/g, '<br>') + '</p>'); para = []; } };
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = line.match(/^\s*(```+|~~~+)\s*([\w+#.-]*)/);
+    if (fence) {
+      flush();
+      const mark = fence[1];
+      const body = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith(mark)) body.push(lines[i++]);
+      i++;
+      out.push(`<div class="code"><div class="code-head"><span>${esc(fence[2] || 'код')}</span><button type="button" class="code-copy">Копировать</button></div><pre><code>${esc(body.join('\n'))}</code></pre></div>`);
+      continue;
+    }
+    if (!line.trim()) { flush(); i++; continue; }
+    const hd = line.match(/^(#{1,6})\s+(.*)$/);
+    if (hd) { flush(); const n = Math.min(hd[1].length + 1, 6); out.push(`<h${n}>${inline(hd[2])}</h${n}>`); i++; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); out.push('<hr>'); i++; continue; }
+    if (/^\s*>/.test(line)) {
+      flush();
+      const q = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) q.push(lines[i++].replace(/^\s*>\s?/, ''));
+      out.push('<blockquote>' + md(q.join('\n')) + '</blockquote>');
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      flush();
+      const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+      const head = cells(line);
+      i += 2;
+      let t = '<div class="table"><table><thead><tr>' + head.map((c) => `<th>${inline(c)}</th>`).join('') + '</tr></thead><tbody>';
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) t += '<tr>' + cells(lines[i++]).map((c) => `<td>${inline(c)}</td>`).join('') + '</tr>';
+      out.push(t + '</tbody></table></div>');
+      continue;
+    }
+    const li = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (li) {
+      flush();
+      const ordered = /\d/.test(li[2]);
+      const items = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        if (m && m[1].length <= li[1].length + 1) { items.push([m[3]]); i++; continue; }
+        if (items.length && lines[i].trim() && /^\s{2,}/.test(lines[i])) { items[items.length - 1].push(lines[i].replace(/^\s{2,4}/, '')); i++; continue; }
+        break;
+      }
+      const tag = ordered ? 'ol' : 'ul';
+      const start = ordered ? parseInt(li[2], 10) : 1;
+      out.push(`<${tag}${ordered && start !== 1 ? ` start="${start}"` : ''}>` + items.map((it) => {
+        const nested = it.length > 1 ? md(it.slice(1).join('\n')) : '';
+        let first = inline(it[0]);
+        first = first.replace(/^\[( |x)\]\s/i, (_, x) => (x.trim() ? '☑ ' : '☐ '));
+        return `<li>${first}${nested}</li>`;
+      }).join('') + `</${tag}>`);
+      continue;
+    }
+    para.push(line);
+    i++;
+  }
+  flush();
+  return out.join('');
+}
+
+function inline(s) {
+  const codes = [];
+  let t = esc(s).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, txt, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${txt}</a>`);
+  t = t.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?'"])/g, (_, pre, url) => `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+  t = t.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+  t = t.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>').replace(/(^|[^_\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>');
+  t = t.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  return t.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[n]}</code>`);
+}
+
+$('thread').addEventListener('click', (e) => {
+  const btn = e.target.closest('.code-copy');
+  if (!btn) return;
+  const code = btn.closest('.code').querySelector('code').textContent;
+  navigator.clipboard.writeText(code).then(() => {
+    btn.textContent = 'Скопировано';
+    setTimeout(() => { btn.textContent = 'Копировать'; }, 1500);
+  });
+});
+
+boot();

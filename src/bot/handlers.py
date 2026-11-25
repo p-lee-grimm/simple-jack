@@ -2,16 +2,24 @@
 
 import asyncio
 import json
+import time
 import uuid
+from dataclasses import dataclass, field
+from html import escape as html_escape
 from typing import List, Dict, Any, Optional
 from telegram import Update, Message, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from telegram.error import BadRequest, NetworkError
-from src.claude.executor import execute_claude
+from src.claude.executor import execute_claude, MODEL_ALIASES, EFFORT_LEVELS
+from src.bot.users import get_profile, is_allowed, is_owner, read_file_as
 from src.claude.session_manager import session_manager
+from src.claude import busy
+from src.web import auth as web_auth
 from src.claude.permission_handler import permission_manager
 from src.claude.question_handler import question_manager
-from src.media.downloader import download_photo, download_document, copy_to_workspace
+from src.claude.auth_flow import login_flow, is_auth_error
+from src.media.downloader import (download_photo, download_document, copy_to_workspace,
+                                  FileTooBig, human_size)
 from src.utils.message_splitter import split_message
 from src.utils.markdown_to_html import safe_markdown_to_html
 from config.settings import settings
@@ -24,21 +32,55 @@ logger = setup_logger(__name__)
 # Telegram message size limit
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 
-# Store active stop events by message ID
-active_stop_events = {}
+# Sessions shown per page in /switch
+SESSIONS_PER_PAGE = 8
 
-# Store file paths pending download (download_id -> list of Path objects)
-pending_downloads: Dict[str, list] = {}
+# Active stop events by (chat_id, message_id) — message ids are only unique per chat
+active_stop_events: Dict[tuple, asyncio.Event] = {}
 
-# Per-user locks to serialize message processing
+# Pending file downloads with creation timestamp for TTL-based cleanup.
+# NOTE: in-process only — entries are lost on restart. For multi-process/multi-user
+# deployments this would need to move to a shared store (e.g. Redis).
+_DOWNLOAD_TTL_SECONDS = 86400  # 24 hours
+
+
+@dataclass
+class _DownloadEntry:
+    files: list
+    user_id: int
+    created_at: float = field(default_factory=time.monotonic)
+
+
+# File sets offered as per-file buttons (created files + activity log).
+# Buttons stay clickable until the entry expires.
+_file_sets: Dict[str, _DownloadEntry] = {}
+
+# File buttons shown per keyboard page
+FILE_BUTTONS_PER_PAGE = 8
+
+
+def _prune_downloads() -> None:
+    """Remove file sets older than _DOWNLOAD_TTL_SECONDS."""
+    cutoff = time.monotonic() - _DOWNLOAD_TTL_SECONDS
+    stale = [k for k, v in _file_sets.items() if v.created_at < cutoff]
+    for k in stale:
+        del _file_sets[k]
+
+
+# Per-user locks to serialize message processing.
+# NOTE: _user_locks grows by one entry per unique user and is never pruned.
+# For multi-user deployments consider WeakValueDictionary or LRU eviction.
 _user_locks: Dict[int, asyncio.Lock] = {}
 
 
 def _get_user_lock(user_id: int) -> asyncio.Lock:
-    """Get or create an asyncio lock for a specific user."""
-    if user_id not in _user_locks:
-        _user_locks[user_id] = asyncio.Lock()
-    return _user_locks[user_id]
+    """Get or create an asyncio lock for a specific user.
+
+    Uses dict.setdefault which is atomic in CPython, avoiding a race condition
+    under concurrent_updates=True where two coroutines could both pass an
+    'if user_id not in _user_locks' check simultaneously.
+    """
+    return _user_locks.setdefault(user_id, asyncio.Lock())
 
 
 async def _reply_with_retry(message: Message, text: str, **kwargs) -> None:
@@ -94,7 +136,7 @@ def create_streaming_callback(status_message: Message, stop_event: asyncio.Event
 async def stop_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle stop button press."""
     query = update.callback_query
-    if query.from_user.username != settings.allowed_username:
+    if not is_allowed(query.from_user.username):
         await query.answer("⛔ Доступ запрещён.")
         return
     await query.answer()
@@ -109,9 +151,10 @@ async def stop_button_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     message_id = int(raw_id)
+    key = (query.message.chat_id, message_id)
 
-    if message_id in active_stop_events:
-        stop_event = active_stop_events[message_id]
+    if key in active_stop_events:
+        stop_event = active_stop_events[key]
         stop_event.set()
         logger.info(f"Stop event set for message {message_id}")
 
@@ -127,7 +170,7 @@ async def stop_button_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 async def permission_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle permission approve/deny button press."""
     query = update.callback_query
-    if query.from_user.username != settings.allowed_username:
+    if not is_allowed(query.from_user.username):
         await query.answer("⛔ Доступ запрещён.")
         return
     await query.answer()
@@ -179,7 +222,7 @@ async def permission_button_callback(update: Update, context: ContextTypes.DEFAU
 async def question_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle question answer button press (single-select, multi-select toggle, done, other)."""
     query = update.callback_query
-    if query.from_user.username != settings.allowed_username:
+    if not is_allowed(query.from_user.username):
         await query.answer("⛔ Доступ запрещён.")
         return
     data = query.data  # format: q_{request_id}_{question_idx}_{action}
@@ -531,26 +574,46 @@ def create_permission_callback(chat, reply_to_message_id: int, tracked_ids: set,
     return on_permission_request
 
 
-async def send_response_html(
-    status_message: Optional[Message],
-    update: Update,
-    response_text: str,
-):
-    """Send final response as a NEW message (preserves chat history).
+def create_mcp_confirm(chat, reply_to_message_id: int, tracked_ids: set):
+    """Подтверждение записи во внешний сервис (Notion и т.п.) — спрашивает MCP-шлюз.
 
-    The streaming status message is deleted (if provided) and the final
-    formatted response is sent as a new message so it persists in chat history.
+    Кнопки те же perm_*, их разбирает permission_button_callback; «Всегда» тут
+    нет нарочно: запись в чужие документы каждый раз видна человеку.
+    """
+    async def confirm(item: Dict[str, Any]) -> Optional[str]:
+        request_id = str(uuid.uuid4())[:8]
+        tracked_ids.add(request_id)
+        text = f"🔐 Claude хочет изменить данные\n\n• {item['tool']}"
+        if item.get("summary"):
+            text += f" · {item['summary']}"
+        detail = item.get("detail") or ""
+        if detail:
+            text += f"\n\n{detail[:3000]}"
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Разрешить", callback_data=f"perm_once_{request_id}"),
+            InlineKeyboardButton("📌 В этом диалоге", callback_data=f"perm_session_{request_id}"),
+        ], [InlineKeyboardButton("❌ Отклонить", callback_data=f"perm_deny_{request_id}")]])
+        request = permission_manager.create_request(item["tool"], {}, request_id)
+        await chat.send_message(text[:TELEGRAM_MAX_MESSAGE_LENGTH], reply_markup=keyboard,
+                                reply_to_message_id=reply_to_message_id)
+        try:
+            return await asyncio.wait_for(request.response_future, timeout=900)
+        except asyncio.TimeoutError:
+            permission_manager.resolve(request_id, "deny")
+            return None
+
+    return confirm
+
+
+async def send_response_html(update: Update, response_text: str):
+    """Send final response as a new message (preserves chat history).
+
+    The streaming status message must be deleted by the caller before calling
+    this function; it is not managed here.
     """
     html_text, parse_mode = safe_markdown_to_html(response_text)
 
     logger.debug(f"send_response_html: input_len={len(response_text)}, html_len={len(html_text)}, has_backtick={'`' in response_text}, has_code_tag={'<code>' in html_text}")
-
-    # Delete the streaming status message if provided
-    if status_message:
-        try:
-            await status_message.delete()
-        except Exception:
-            pass
 
     # Send final response as new message(s) — they persist in chat history
     chunks = split_message(html_text, is_html=True)
@@ -584,7 +647,8 @@ def _human_size(size_bytes: int) -> str:
 
 
 async def send_created_files(update: Update, created_files):
-    """Show a summary of created files with a Download button."""
+    """Show a summary of created files with one download button per file."""
+    created_files = _sendable(update, created_files)
     if not created_files:
         return
 
@@ -593,8 +657,10 @@ async def send_created_files(update: Update, created_files):
     for file_path in created_files:
         try:
             size = file_path.stat().st_size
-            if size > 50 * 1024 * 1024:
-                warnings.append(f"⚠️ {file_path.name} — слишком большой (> 50 MB)")
+            if size > settings.max_upload_bytes:
+                warnings.append(
+                    f"⚠️ {file_path.name} — слишком большой (> {settings.max_upload_mb} MB)"
+                )
             else:
                 valid_files.append((file_path, size))
         except Exception as e:
@@ -602,8 +668,10 @@ async def send_created_files(update: Update, created_files):
             warnings.append(f"⚠️ {file_path.name} — ошибка доступа")
 
     lines = ["📎 <b>Созданные файлы:</b>\n"]
-    for fp, size in valid_files:
+    for fp, size in valid_files[:30]:
         lines.append(f"  • <code>{fp.name}</code>  ({_human_size(size)})")
+    if len(valid_files) > 30:
+        lines.append(f"  ... и ещё {len(valid_files) - 30} — см. кнопки ниже")
     for w in warnings:
         lines.append(w)
 
@@ -612,20 +680,12 @@ async def send_created_files(update: Update, created_files):
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
         return
 
-    download_id = str(uuid.uuid4())[:8]
-    pending_downloads[download_id] = [fp for fp, _ in valid_files]
-
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            f"📥 Скачать ({len(valid_files)})",
-            callback_data=f"dl_{download_id}",
-        )]
-    ])
+    set_id = _register_file_set([fp for fp, _ in valid_files], update.effective_user.id)
 
     await update.message.reply_text(
         "\n".join(lines),
         parse_mode="HTML",
-        reply_markup=keyboard,
+        reply_markup=_build_file_keyboard(set_id, page=0),
     )
 
 
@@ -665,59 +725,158 @@ async def send_tool_activity_log(update: Update, tool_actions):
     # Remove surrogate characters that break UTF-8 encoding
     msg = msg.encode('utf-8', errors='replace').decode('utf-8')
 
+    set_id = _register_file_set(
+        _sendable(update, _files_from_actions(tool_actions)), update.effective_user.id
+    )
+    keyboard = _build_file_keyboard(set_id, page=0) if set_id else None
+
     try:
-        await _reply_with_retry(update.message, msg, parse_mode="HTML")
+        await _reply_with_retry(
+            update.message, msg, parse_mode="HTML", reply_markup=keyboard
+        )
     except (BadRequest, Exception) as e:
         logger.warning(f"Failed to send tool activity log: {e}")
 
 
-async def download_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle download button press — send stored files."""
+def _files_from_actions(tool_actions) -> List:
+    """Unique, sendable files Claude touched — written/edited first, then read."""
+    written, read = [], []
+    seen = set()
+    for action in tool_actions:
+        path = getattr(action, "file_path", None)
+        if path is None or path in seen:
+            continue
+        try:
+            if not path.is_file() or path.stat().st_size > settings.max_upload_bytes:
+                continue
+        except OSError:
+            continue
+        seen.add(path)
+        (written if action.tool_name in ("Write", "Edit") else read).append(path)
+    return written + read
+
+
+def _sendable(update: Update, files) -> List:
+    """A guest only gets files that really are inside their folder (symlinks resolved)."""
+    profile = get_profile(update.effective_user.username)
+    if profile is None:
+        return []
+    if profile.is_owner:
+        return list(files)
+    return [f for f in files if profile.contains(f)]
+
+
+def _register_file_set(files, user_id: int) -> Optional[str]:
+    """Store a file set for button callbacks; returns its id (None if empty)."""
+    if not files:
+        return None
+    _prune_downloads()
+    set_id = str(uuid.uuid4())[:8]
+    _file_sets[set_id] = _DownloadEntry(files=list(files), user_id=user_id)
+    return set_id
+
+
+def _build_file_keyboard(set_id: str, page: int) -> Optional[InlineKeyboardMarkup]:
+    """One button per file on the given page, plus pagination when needed."""
+    entry = _file_sets.get(set_id)
+    if entry is None or not entry.files:
+        return None
+
+    files = entry.files
+    total_pages = (len(files) + FILE_BUTTONS_PER_PAGE - 1) // FILE_BUTTONS_PER_PAGE
+    page = max(0, min(page, total_pages - 1))
+    start = page * FILE_BUTTONS_PER_PAGE
+
+    rows = []
+    for idx in range(start, min(start + FILE_BUTTONS_PER_PAGE, len(files))):
+        name = files[idx].name
+        if len(name) > 40:
+            name = name[:37] + "..."
+        rows.append([InlineKeyboardButton(
+            f"📄 {name}", callback_data=f"f_{set_id}_{idx}"
+        )])
+
+    if total_pages > 1:
+        prev_page = (page - 1) % total_pages
+        next_page = (page + 1) % total_pages
+        rows.append([
+            InlineKeyboardButton("⬅️", callback_data=f"fp_{set_id}_{prev_page}"),
+            InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data=f"fp_{set_id}_{page}"),
+            InlineKeyboardButton("➡️", callback_data=f"fp_{set_id}_{next_page}"),
+        ])
+
+    return InlineKeyboardMarkup(rows)
+
+
+def _parse_file_callback(data: str, prefix: str):
+    """Parse '<prefix>_<set_id>_<int>' → (set_id, int) or (None, None)."""
+    rest = data[len(prefix) + 1:]
+    set_id, _, num = rest.rpartition("_")
+    if not set_id or not num.isdigit():
+        return None, None
+    return set_id, int(num)
+
+
+async def file_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle a file button press — send that single file into the chat."""
     query = update.callback_query
-    if query.from_user.username != settings.allowed_username:
+    if not is_allowed(query.from_user.username):
         await query.answer("⛔ Доступ запрещён.")
         return
-    await query.answer()
 
-    download_id = query.data[3:]  # strip "dl_"
-    files = pending_downloads.pop(download_id, None)
-
-    if files is None:
-        try:
-            original_text = query.message.text_html or query.message.text or ""
-            await query.edit_message_text(
-                original_text + "\n\n⚠️ Файлы уже были скачаны или ссылка устарела.",
-                parse_mode="HTML",
-                reply_markup=None,
-            )
-        except BadRequest:
-            pass
+    set_id, index = _parse_file_callback(query.data, "f")
+    entry = _file_sets.get(set_id) if set_id else None
+    if (entry is None or index is None or index >= len(entry.files)
+            or entry.user_id != query.from_user.id):
+        await query.answer("⚠️ Ссылка устарела.", show_alert=True)
         return
 
-    for file_path in files:
-        try:
-            with open(file_path, 'rb') as f:
-                await query.message.reply_document(
-                    document=f,
-                    filename=file_path.name,
-                    caption=f"📎 {file_path.name}",
-                )
-            logger.info(f"Sent created file: {file_path}")
-        except Exception as e:
-            logger.error(f"Failed to send file {file_path}: {e}", exc_info=True)
-            await query.message.reply_text(
-                f"⚠️ Не удалось отправить файл {file_path.name}"
-            )
+    await query.answer()
+    file_path = entry.files[index]
+    profile = get_profile(query.from_user.username)
 
     try:
-        original_text = query.message.text_html or query.message.text or ""
-        await query.edit_message_text(
-            original_text + "\n\n✅ Отправлено",
-            parse_mode="HTML",
-            reply_markup=None,
+        if not file_path.is_file():
+            await query.message.reply_text(f"⚠️ Файл больше не существует: {file_path.name}")
+            return
+        if file_path.stat().st_size > settings.max_upload_bytes:
+            await query.message.reply_text(
+                f"⚠️ {file_path.name} — слишком большой (> {settings.max_upload_mb} MB)"
+            )
+            return
+        # Read with the user's own rights: a guest can't get a file they couldn't open
+        data = await asyncio.to_thread(read_file_as, profile, file_path)
+        await query.message.reply_document(
+            document=data,
+            filename=file_path.name,
+            caption=f"📎 {file_path.name}",
         )
+        logger.info(f"Sent file via button: {file_path}")
+    except Exception as e:
+        logger.error(f"Failed to send file {file_path}: {e}", exc_info=True)
+        await query.message.reply_text(f"⚠️ Не удалось отправить файл {file_path.name}")
+
+
+async def file_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle pagination arrows under a file list."""
+    query = update.callback_query
+    if not is_allowed(query.from_user.username):
+        await query.answer("⛔ Доступ запрещён.")
+        return
+
+    set_id, page = _parse_file_callback(query.data, "fp")
+    entry = _file_sets.get(set_id) if set_id else None
+    keyboard = (_build_file_keyboard(set_id, page)
+                if entry and entry.user_id == query.from_user.id and page is not None else None)
+    if keyboard is None:
+        await query.answer("⚠️ Ссылка устарела.", show_alert=True)
+        return
+
+    await query.answer()
+    try:
+        await query.edit_message_reply_markup(reply_markup=keyboard)
     except BadRequest:
-        pass
+        pass  # same page pressed — markup unchanged
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -734,8 +893,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/start - показать это сообщение\n"
         "/help - справка\n"
         "/reset - начать новый диалог\n"
-        "/switch - список сессий / переключение"
+        "/switch - список сессий / переключение\n"
+        "/model - выбрать модель (fable, opus, sonnet, haiku)\n"
+        "/effort - насколько тщательно думать\n"
+        "/otp - код для входа в веб-интерфейс\n"
+        "/connect - подключить Notion и другие сервисы"
     )
+    if is_owner(update.effective_user.username):
+        welcome_message += "\n/login - заново войти в Claude"
     await update.message.reply_text(welcome_message)
 
 
@@ -753,9 +918,87 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/reset — новый диалог (старая сессия сохраняется)\n"
         "/switch — список сессий\n"
         "/switch <code>&lt;id&gt;</code> — переключиться на сессию\n"
+        "/model — модель: fable, opus, sonnet, haiku\n"
+        "/effort — effort: low, medium, high, xhigh, max\n"
+        "/otp — код для входа в веб-интерфейс (те же диалоги в браузере)\n"
+        "/connect — подключения: Notion и другие сервисы\n"
         "/help — эта справка"
     )
+    if is_owner(update.effective_user.username):
+        help_message += "\n/login — заново войти в Claude (если истекла авторизация)"
     await update.message.reply_text(help_message, parse_mode="HTML")
+
+
+# /model and /effort: pref key -> (allowed values, title, hint)
+_CHOICES = {
+    "model": (MODEL_ALIASES, "Модель", "Каждый вариант — последняя версия своего семейства."),
+    "effort": (EFFORT_LEVELS, "Effort", "Чем выше, тем дольше и тщательнее думает."),
+}
+
+
+def _choice_view(user_id: int, key: str):
+    values, title, hint = _CHOICES[key]
+    current = session_manager.load_prefs(user_id).get(key)
+    text = (f"⚙️ <b>{title}</b>: <code>{current or 'по умолчанию'}</code>\n\n{hint}\n"
+            f"Можно и текстом: /{key} <code>{values[0]}</code>")
+
+    def label(v):
+        return f"✅ {v}" if v == current else v
+
+    row = [InlineKeyboardButton(label(v), callback_data=f"pref_{key}_{v}") for v in values]
+    rows = [row[i:i + 3] for i in range(0, len(row), 3)]
+    rows.append([InlineKeyboardButton(
+        "✅ по умолчанию" if current is None else "по умолчанию",
+        callback_data=f"pref_{key}_default",
+    )])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _choice_command(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
+    user_id = update.effective_user.id
+    values = _CHOICES[key][0]
+    if context.args:
+        value = context.args[0].lower()
+        if value in ("default", "сброс", "reset"):
+            session_manager.set_pref(user_id, key, None)
+        elif value in values:
+            session_manager.set_pref(user_id, key, value)
+        else:
+            await update.message.reply_text(
+                f"❌ Не знаю «{value}». Варианты: {', '.join(values)}, default."
+            )
+            return
+    text, keyboard = _choice_view(user_id, key)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def model_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /model [fable|opus|sonnet|haiku|default]."""
+    await _choice_command(update, context, "model")
+
+
+async def effort_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /effort [low|medium|high|xhigh|max|default]."""
+    await _choice_command(update, context, "effort")
+
+
+async def pref_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /model and /effort buttons: pref_<key>_<value>."""
+    query = update.callback_query
+    if not is_allowed(query.from_user.username):
+        await query.answer("⛔ Доступ запрещён.")
+        return
+    _, key, value = query.data.split("_", 2)
+    if key not in _CHOICES or (value != "default" and value not in _CHOICES[key][0]):
+        await query.answer()
+        return
+    session_manager.set_pref(query.from_user.id, key, None if value == "default" else value)
+    await query.answer("Сохранено")
+    text, keyboard = _choice_view(query.from_user.id, key)
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+    except BadRequest:
+        pass  # pressed the already-selected option
 
 
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -774,6 +1017,60 @@ async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def _render_sessions_page(user_id: int, page: int):
+    """
+    Render one page of the session list.
+
+    Returns (text, keyboard) or None if the user has no sessions.
+    """
+    sessions = session_manager.list_sessions(user_id)
+    if not sessions:
+        return None
+
+    total_pages = max(1, (len(sessions) + SESSIONS_PER_PAGE - 1) // SESSIONS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * SESSIONS_PER_PAGE
+    chunk = sessions[start:start + SESSIONS_PER_PAGE]
+
+    lines = [f"📋 <b>Ваши сессии</b> ({len(sessions)}) — стр. {page + 1}/{total_pages}\n"]
+    for sess, is_active in chunk:
+        marker = "▶️ " if is_active else "  "
+        created = sess.created_at.strftime("%d.%m %H:%M")
+        msg_count = len(sess.messages)
+        preview = html_escape(sess.preview())
+        short_id = sess.session_id[:8]
+
+        lines.append(
+            f"{marker}<code>{short_id}</code>  {created}  ({msg_count} сообщ.)\n"
+            f"    {preview}"
+        )
+
+    lines.append(
+        "\nПереключить: /switch <code>&lt;id&gt;</code> (достаточно первых символов)"
+    )
+
+    # Safety net: never exceed Telegram's limit (escaping can inflate previews).
+    # Drop whole entries instead of cutting text mid-tag.
+    footer = lines.pop()
+    while len(lines) > 1 and len("\n".join(lines + [footer])) > TELEGRAM_MAX_MESSAGE_LENGTH:
+        lines.pop()
+    lines.append(footer)
+
+    text = "\n".join(lines)
+
+    keyboard = None
+    if total_pages > 1:
+        prev_page = page - 1 if page > 0 else total_pages - 1
+        next_page = page + 1 if page < total_pages - 1 else 0
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀️", callback_data=f"sw_{prev_page}"),
+            InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="sw_noop"),
+            InlineKeyboardButton("▶️", callback_data=f"sw_{next_page}"),
+        ]])
+
+    return text, keyboard
+
+
 async def switch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /switch command — list sessions or switch to one."""
     user_id = update.effective_user.id
@@ -789,9 +1086,10 @@ async def switch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 f"✅ Переключено на сессию <code>{session.session_id}</code>\n"
                 f"Сообщений: {msg_count}\n"
-                f"Превью: {preview}",
+                f"Превью: {html_escape(preview)}",
                 parse_mode="HTML",
             )
+            await _send_web_recap(update.message, session)
         else:
             await update.message.reply_text(
                 f"❌ Сессия с ID <code>{target}</code> не найдена.\n"
@@ -800,34 +1098,98 @@ async def switch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    # List all sessions
-    sessions = session_manager.list_sessions(user_id)
+    # List all sessions (paginated)
+    rendered = _render_sessions_page(user_id, 0)
 
-    if not sessions:
+    if rendered is None:
         await update.message.reply_text("Нет сохранённых сессий.")
         return
 
-    lines = ["📋 <b>Ваши сессии:</b>\n"]
-    for i, (sess, is_active) in enumerate(sessions):
-        marker = "▶️ " if is_active else "  "
-        created = sess.created_at.strftime("%d.%m %H:%M")
-        msg_count = len(sess.messages)
-        preview = sess.preview()
-        short_id = sess.session_id[:8]
-
-        lines.append(
-            f"{marker}<code>{short_id}</code>  {created}  ({msg_count} сообщ.)\n"
-            f"    {preview}"
-        )
-
-    lines.append(
-        "\nПереключить: /switch <code>&lt;id&gt;</code> (достаточно первых символов)"
-    )
-
+    text, keyboard = rendered
     await update.message.reply_text(
-        "\n".join(lines),
+        text,
         parse_mode="HTML",
+        reply_markup=keyboard,
     )
+
+
+async def switch_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle pagination buttons of the /switch session list."""
+    query = update.callback_query
+    await query.answer()
+
+    payload = query.data.split("_", 1)[1]
+    if payload == "noop":
+        return
+
+    try:
+        page = int(payload)
+    except ValueError:
+        return
+
+    rendered = _render_sessions_page(query.from_user.id, page)
+    if rendered is None:
+        await query.edit_message_text("Нет сохранённых сессий.")
+        return
+
+    text, keyboard = rendered
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+    except BadRequest as e:
+        # Ignore "message is not modified" when the page didn't change
+        if "not modified" not in str(e).lower():
+            raise
+
+
+def _web_recap(session):
+    """Сводка того, что писали в этот диалог из веба, пока бот его не видел.
+
+    Возвращает (html, keyboard) или None. tg_synced — сколько сообщений
+    истории уже «видел» чат; его ставит веб при первом своём сообщении и бот
+    после каждого обмена.
+    """
+    synced = session.extra.get("tg_synced")
+    if synced is None or synced >= len(session.messages):
+        return None
+    new = session.messages[synced:]
+    web_user = [m for m in new if m.get("role") == "user"
+                and (m.get("metadata") or {}).get("source") == "web"]
+    if not web_user:
+        return None
+    tail = new[-4:]
+    more = ", вот последние" if len(new) > len(tail) else ""
+    lines = [f"🌐 <b>Пока ты был в вебе</b> ({len(web_user)} сообщ.{more}):\n"]
+    for m in tail:
+        meta = m.get("metadata") or {}
+        text = meta.get("text") if m.get("role") == "user" and "text" in meta else m.get("content", "")
+        text = " ".join((text or "").split())
+        if not text:
+            text = "(работал с файлами)" if meta.get("blocks") else "…"
+        if len(text) > 220:
+            text = text[:217] + "…"
+        who = "Ты" if m.get("role") == "user" else "Claude"
+        lines.append(f"<b>{who}:</b> {html_escape(text)}")
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "Открыть в вебе", url=f"{settings.web_public_url}#{session.session_id}")]])
+    return "\n".join(lines), keyboard
+
+
+async def _send_web_recap(message: Message, session) -> None:
+    recap = _web_recap(session)
+    if recap is None:
+        return
+    text, keyboard = recap
+    try:
+        await _reply_with_retry(message, text, parse_mode="HTML", reply_markup=keyboard,
+                                disable_web_page_preview=True)
+    except Exception as e:
+        logger.warning(f"Failed to send web recap: {e}")
+    session.extra["tg_synced"] = len(session.messages)
+    session_manager.save_session(session)
 
 
 async def _handle_claude_request(
@@ -840,11 +1202,49 @@ async def _handle_claude_request(
     session,
     empty_response_text: str = "✅ Claude выполнил команду без текстового ответа.",
 ):
+    """Занять диалог (его может держать веб), показать сводку из веба и выполнить запрос."""
+    sid = session.session_id
+    if not await busy.acquire_for_telegram(sid):
+        try:
+            await status_message.delete()
+        except Exception:
+            pass
+        await _reply_with_retry(
+            update.message,
+            "🌐 Этот диалог сейчас отвечает в веб-интерфейсе. Дождись ответа там "
+            "или начни новый диалог: /reset",
+        )
+        return
+    try:
+        # пока ждали, веб мог дописать историю — берём свежую
+        session = session_manager.load_session(user_id, sid) or session
+        continue_session = continue_session or len(session.messages) > 0
+        await _send_web_recap(update.message, session)
+        await _handle_claude_request_locked(
+            update, status_message, stop_event, user_message, continue_session,
+            user_id, session, empty_response_text,
+        )
+    finally:
+        busy.release_telegram(sid)
+
+
+async def _handle_claude_request_locked(
+    update: Update,
+    status_message: Message,
+    stop_event: asyncio.Event,
+    user_message: str,
+    continue_session: bool,
+    user_id: int,
+    session,
+    empty_response_text: str,
+):
     """Common logic for handling a Claude request with permissions and HTML formatting."""
     perm_request_ids = set()
     question_request_ids = set()
 
     pre_approved = session.approved_tools | session_manager.load_always_approved(user_id)
+    profile = get_profile(update.effective_user.username)
+    prefs = session_manager.load_prefs(user_id)
 
     streaming_callback = create_streaming_callback(status_message, stop_event)
     permission_callback = create_permission_callback(
@@ -871,6 +1271,10 @@ async def _handle_claude_request(
             on_permission_request=permission_callback,
             on_question=question_callback,
             pre_approved_tools=pre_approved or None,
+            profile=profile,
+            model=prefs.get("model"),
+            effort=prefs.get("effort"),
+            mcp_confirm=create_mcp_confirm(update.message.chat, update.message.message_id, perm_request_ids),
         )
 
         logger.info(f"execute_claude returned: error={response.error!r}, text_len={len(response.text or '')}, files={len(response.created_files)}")
@@ -882,6 +1286,17 @@ async def _handle_claude_request(
         except Exception as e:
             logger.debug(f"Could not delete status message: {e}")
 
+        if is_auth_error(response.error):
+            if profile.is_owner:
+                await _offer_login(update.message, response.error)
+            else:
+                # one CLI login serves everyone; only the owner may redo it
+                await _reply_with_retry(
+                    update.message,
+                    "🔐 У бота слетела авторизация в Claude. Попроси владельца бота нажать /login.",
+                )
+            return
+
         if response.error and response.error != "Остановлено пользователем":
             error_msg = f"❌ Ошибка при выполнении Claude:\n\n{response.error}"
             await _reply_with_retry(update.message, error_msg)
@@ -889,18 +1304,19 @@ async def _handle_claude_request(
 
         if response.error == "Остановлено пользователем":
             if response.text and response.text.strip():
-                await send_response_html(None, update, response.text)
+                await send_response_html(update, response.text)
             else:
                 await _reply_with_retry(update.message, "🛑 Выполнение остановлено.")
             return
 
         session.add_message("user", user_message)
         session.add_message("assistant", response.text)
+        session.extra["tg_synced"] = len(session.messages)
         session_manager.save_session(session)
 
         if response.text and response.text.strip():
             logger.info(f"Sending response to user ({len(response.text)} chars)")
-            await send_response_html(None, update, response.text)
+            await send_response_html(update, response.text)
             logger.info("Response sent successfully")
         else:
             logger.info("Empty response, sending placeholder")
@@ -916,11 +1332,119 @@ async def _handle_claude_request(
             question_manager.cancel(rid)
 
 
+async def _start_processing(update: Update, status_text: str) -> tuple[Message, asyncio.Event]:
+    """Send a status message with a stop button and register a stop event.
+
+    Returns (status_message, stop_event). The caller must remove stop_event
+    from active_stop_events in a finally block:
+        finally: active_stop_events.pop((status_message.chat_id, status_message.message_id), None)
+    """
+    # Send status with a temporary callback_data — we don't know message_id yet.
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🛑 Прекратить", callback_data="stop_temp")
+    ]])
+    status_message = await update.message.reply_text(status_text, reply_markup=keyboard)
+
+    stop_event = asyncio.Event()
+    active_stop_events[(status_message.chat_id, status_message.message_id)] = stop_event
+
+    # Update keyboard to the real message ID so stop_button_callback can find the event.
+    await status_message.edit_reply_markup(reply_markup=InlineKeyboardMarkup([[
+        InlineKeyboardButton("🛑 Прекратить", callback_data=f"stop_{status_message.message_id}")
+    ]]))
+    return status_message, stop_event
+
+
+async def _offer_login(message: Message, reason: Optional[str] = None):
+    """Start `claude auth login` and send the user the OAuth link."""
+    try:
+        url = await login_flow.start()
+    except Exception as e:
+        logger.error(f"Could not start Claude login: {e}", exc_info=True)
+        await _reply_with_retry(
+            message,
+            f"❌ Claude не авторизован, и запустить вход не удалось:\n\n{reason or ''}\n\n{e}",
+        )
+        return
+    header = f"🔐 Claude не авторизован: <i>{html_escape(reason)}</i>\n\n" if reason else "🔐 Вход в Claude\n\n"
+    await _reply_with_retry(
+        message,
+        header
+        + f'1. Откройте <a href="{html_escape(url)}">ссылку для входа</a> и подтвердите доступ.\n'
+        "2. Скопируйте код со страницы и пришлите его сюда следующим сообщением.\n\n"
+        "/cancel_login — отменить вход.",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+
+async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /otp: одноразовый код для входа в веб-интерфейс."""
+    user = update.effective_user
+    code = web_auth.issue_code(user.id, user.username)
+    minutes = web_auth.CODE_TTL // 60
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть сайт", url=settings.web_public_url)]])
+    await update.message.reply_text(
+        f"🔐 Код для входа в веб-интерфейс:\n\n<b>{code}</b>\n\n"
+        f"Нажми эти эмодзи по порядку на странице входа. Код одноразовый и живёт {minutes} минут; "
+        "новый /otp отменяет прежний. Никому его не пересылай.",
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
+
+
+async def connect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /connect: подключения к внешним сервисам — через веб (там OAuth)."""
+    from src.connect import oauth
+    rows = []
+    for s in oauth.status(update.effective_user.id):
+        mark = "⚠️ нужно переподключить" if s["broken"] else ("✅ подключён" if s["connected"] else "не подключён")
+        rows.append(f"• {s['title']} — {mark}")
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "Открыть «Подключения»", url=settings.web_public_url + "#connections")]])
+    await update.message.reply_text(
+        "🔌 Подключения\n\n" + "\n".join(rows) +
+        "\n\nПодключать и отключать — на сайте (нужен вход через сервис). Для входа на сайт "
+        "— /otp. Изменения в документах Claude будет делать только после твоего «Разрешить».",
+        reply_markup=keyboard,
+    )
+
+
+async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /login command: re-authorize the Claude CLI."""
+    await _offer_login(update.message)
+
+
+async def cancel_login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /cancel_login command."""
+    login_flow.cancel()
+    await update.message.reply_text("Вход отменён.")
+
+
+async def login_code_handler(update: Update) -> bool:
+    """Treat the message as an OAuth code if a login is pending. Returns True if handled."""
+    if not login_flow.awaiting_code or not is_owner(update.effective_user.username):
+        return False
+    await update.message.chat.send_action("typing")
+    ok, detail = await login_flow.submit(update.message.text)
+    if ok:
+        await update.message.reply_text(
+            f"✅ Claude снова авторизован{f' ({detail})' if detail else ''}. Повторите последний запрос."
+        )
+    else:
+        await update.message.reply_text(f"❌ Вход не удался:\n{detail}\n\n/login — попробовать снова.")
+    return True
+
+
 async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle text messages."""
     # Check if this message is a free-text answer to a question "Other" option
     handled = await question_text_handler(update, context)
     if handled:
+        return
+
+    # Check if this message is the OAuth code for a pending Claude login
+    if await login_code_handler(update):
         return
 
     user_id = update.effective_user.id
@@ -935,22 +1459,7 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
     async with user_lock:
         await update.message.chat.send_action("typing")
-
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🛑 Прекратить", callback_data="stop_temp")]
-        ])
-        status_message = await update.message.reply_text(
-            "⏳ Обрабатываю запрос...",
-            reply_markup=keyboard
-        )
-
-        stop_event = asyncio.Event()
-        active_stop_events[status_message.message_id] = stop_event
-
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🛑 Прекратить", callback_data=f"stop_{status_message.message_id}")]
-        ])
-        await status_message.edit_reply_markup(reply_markup=keyboard)
+        status_message, stop_event = await _start_processing(update, "⏳ Обрабатываю запрос...")
 
         try:
             session = session_manager.get_session(user_id)
@@ -966,10 +1475,9 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             try:
                 await _reply_with_retry(update.message, "❌ Произошла ошибка при обработке сообщения.")
             except Exception:
-                pass  # If we can't send the error, log it and move on
+                pass
         finally:
-            if status_message.message_id in active_stop_events:
-                del active_stop_events[status_message.message_id]
+            active_stop_events.pop((status_message.chat_id, status_message.message_id), None)
 
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -986,22 +1494,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async with user_lock:
         await update.message.chat.send_action("typing")
-
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🛑 Прекратить", callback_data="stop_temp")]
-        ])
-        status_message = await update.message.reply_text(
-            "⏳ Обрабатываю изображение...",
-            reply_markup=keyboard
-        )
-
-        stop_event = asyncio.Event()
-        active_stop_events[status_message.message_id] = stop_event
-
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🛑 Прекратить", callback_data=f"stop_{status_message.message_id}")]
-        ])
-        await status_message.edit_reply_markup(reply_markup=keyboard)
+        status_message, stop_event = await _start_processing(update, "⏳ Обрабатываю изображение...")
 
         try:
             photo = update.message.photo[-1]
@@ -1010,7 +1503,9 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("❌ Не удалось скачать изображение")
                 return
 
-            workspace_path = copy_to_workspace(file_path, user_id)
+            workspace_path = copy_to_workspace(
+                file_path, user_id, get_profile(update.effective_user.username)
+            )
             if not workspace_path:
                 await update.message.reply_text("❌ Не удалось скопировать изображение в рабочую директорию")
                 return
@@ -1032,8 +1527,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
         finally:
-            if status_message.message_id in active_stop_events:
-                del active_stop_events[status_message.message_id]
+            active_stop_events.pop((status_message.chat_id, status_message.message_id), None)
 
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1050,30 +1544,27 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async with user_lock:
         await update.message.chat.send_action("typing")
-
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🛑 Прекратить", callback_data="stop_temp")]
-        ])
-        status_message = await update.message.reply_text(
-            "⏳ Обрабатываю документ...",
-            reply_markup=keyboard
-        )
-
-        stop_event = asyncio.Event()
-        active_stop_events[status_message.message_id] = stop_event
-
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🛑 Прекратить", callback_data=f"stop_{status_message.message_id}")]
-        ])
-        await status_message.edit_reply_markup(reply_markup=keyboard)
+        status_message, stop_event = await _start_processing(update, "⏳ Обрабатываю документ...")
 
         try:
-            file_path = await download_document(update.message.document, user_id)
+            try:
+                file_path = await download_document(update.message.document, user_id)
+            except FileTooBig as e:
+                limit = settings.max_download_mb
+                await _reply_with_retry(
+                    update.message,
+                    f"❌ Файл {human_size(e.size_bytes)} — больше предела в {limit} МБ.\n"
+                    "Telegram не отдаёт боту файлы больше 20 МБ через облачный Bot API; "
+                    "чтобы принимать до 50 МБ, нужен локальный Bot API сервер."
+                )
+                return
             if not file_path:
                 await update.message.reply_text("❌ Не удалось скачать документ")
                 return
 
-            workspace_path = copy_to_workspace(file_path, user_id)
+            workspace_path = copy_to_workspace(
+                file_path, user_id, get_profile(update.effective_user.username)
+            )
             if not workspace_path:
                 await update.message.reply_text("❌ Не удалось скопировать документ в рабочую директорию")
                 return
@@ -1095,5 +1586,4 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
         finally:
-            if status_message.message_id in active_stop_events:
-                del active_stop_events[status_message.message_id]
+            active_stop_events.pop((status_message.chat_id, status_message.message_id), None)

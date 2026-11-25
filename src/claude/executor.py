@@ -6,9 +6,90 @@ import os
 import time
 from pathlib import Path
 from typing import List, Optional, Set, Callable, Awaitable, Dict, Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from config.settings import settings
+from src.bot.users import UserProfile, kill_all_processes
 from src.utils.logger import setup_logger
+
+# logger must be defined before any function that uses it at call-time
+logger = setup_logger(__name__)
+
+MAX_PERMISSION_RETRIES = 5
+MAX_PROCESS_WALL_CLOCK = 30 * 60  # 30 minutes overall timeout per process
+
+# Tool taxonomy — single source of truth for all tool classification.
+# SAFE_TOOLS: auto-allowed on every run, no user approval needed.
+SAFE_TOOLS: frozenset = frozenset({"Read", "Glob", "Grep", "Explore", "Task", "TaskOutput"})
+# UI_ONLY_TOOLS: Claude internal planning/UI tools — not dangerous, skip in permission UI.
+UI_ONLY_TOOLS: frozenset = frozenset({
+    "EnterPlanMode", "ExitPlanMode",
+    "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "NotebookEdit",
+})
+AUTO_APPROVED_TOOLS: frozenset = SAFE_TOOLS | UI_ONLY_TOOLS
+
+# /model and /effort choices — aliases resolve to the latest model of each family
+MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+_GUEST_SYSTEM_PROMPT = (
+    "Ты работаешь в личной папке пользователя: {workspace}. Все файлы создавай и "
+    "меняй только в ней. Остальная система тебе недоступна на уровне прав ОС — "
+    "если команда упала с Permission denied за пределами папки, это ожидаемо, не "
+    "пытайся это обойти."
+)
+
+
+def _base_cmd(profile: UserProfile, model: Optional[str], effort: Optional[str],
+              live: bool = False) -> list:
+    """CLI invocation up to (not including) session/tool flags.
+
+    live=True — долгоживущий процесс для веба: сообщения идут в stdin как
+    stream-json, разрешения и AskUserQuestion — через control-протокол
+    (--permission-prompt-tool stdio), текст — дельтами.
+    """
+    if profile.is_owner:
+        cmd = [profile.cli_path]
+    else:
+        # Токен — не через --preserve-env (sudo пишет значение в журнал), а из файла
+        # гостя: его читает лаунчер settings.guest_launcher, см. users.sync_guest_tokens
+        cmd = ["sudo", "-n", "-u", profile.run_as, "-H", "--", settings.guest_launcher]
+    if live:
+        cmd += ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
+                "--permission-prompt-tool", "stdio", "--include-partial-messages"]
+    else:
+        cmd += ["-p", "--output-format", "stream-json", "--verbose"]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--effort", effort]
+    if not profile.is_owner:
+        cmd += [
+            "--dangerously-skip-permissions",
+            "--append-system-prompt", _GUEST_SYSTEM_PROMPT.format(workspace=profile.workspace_dir),
+        ]
+    return cmd
+
+
+def _kill(process, profile: UserProfile) -> None:
+    """Kill the CLI. A guest's CLI runs under sudo as another user, so signal that user."""
+    if not profile.is_owner:
+        kill_all_processes(profile)
+    try:
+        process.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+# Semaphore to limit concurrent Claude CLI processes (prevent OOM).
+# Initialized lazily inside the running event loop — creating asyncio primitives
+# at module level is deprecated in Python 3.10+ and errors in Python 3.12+.
+_claude_semaphore: Optional[asyncio.Semaphore] = None
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    global _claude_semaphore
+    if _claude_semaphore is None:
+        _claude_semaphore = asyncio.Semaphore(2)
+    return _claude_semaphore
 
 
 async def retry_async(func, max_retries=3, delay=2.0, backoff=2.0):
@@ -24,20 +105,12 @@ async def retry_async(func, max_retries=3, delay=2.0, backoff=2.0):
             delay *= backoff
 
 
-logger = setup_logger(__name__)
-
-MAX_PERMISSION_RETRIES = 5
-MAX_PROCESS_WALL_CLOCK = 30 * 60  # 30 minutes overall timeout per process
-
-# Semaphore to limit concurrent Claude CLI processes (prevent OOM)
-_claude_semaphore = asyncio.Semaphore(2)
-
-
 @dataclass
 class ToolAction:
     """A tool action performed by Claude."""
     tool_name: str
     summary: str
+    file_path: Optional[Path] = None  # set for file-touching tools (Read/Write/Edit)
 
 
 @dataclass
@@ -47,7 +120,7 @@ class ClaudeResponse:
     created_files: List[Path]
     exit_code: int
     error: Optional[str] = None
-    tool_actions: List[ToolAction] = None
+    tool_actions: List[ToolAction] = field(default_factory=list)
 
 
 _SKIP_DIRS = {'.git', 'node_modules', '__pycache__', '.venv', '.claude'}
@@ -83,7 +156,7 @@ def _extract_text_from_events(events: list) -> str:
     return "".join(text_parts)
 
 
-def _extract_tool_actions(events: list) -> List[ToolAction]:
+def _extract_tool_actions(events: list, workspace_dir: Optional[Path] = None) -> List[ToolAction]:
     """Extract tool use actions from assistant events for activity log."""
     actions = []
     for event in events:
@@ -96,6 +169,7 @@ def _extract_tool_actions(events: list) -> List[ToolAction]:
             tool_name = block.get("name", "")
             tool_input = block.get("input", {})
 
+            raw_file = ""
             if tool_name == "Bash":
                 cmd = tool_input.get("command", "")
                 desc = tool_input.get("description", "")
@@ -104,17 +178,39 @@ def _extract_tool_actions(events: list) -> List[ToolAction]:
                 path = tool_input.get("file_path", "") or tool_input.get("path", "")
                 pattern = tool_input.get("pattern", "")
                 summary = path or pattern
+                if tool_name == "Read":
+                    raw_file = tool_input.get("file_path", "")
             elif tool_name in ("Write", "Edit"):
                 path = tool_input.get("file_path", "")
                 summary = path
+                raw_file = path
             elif tool_name == "Task":
                 summary = tool_input.get("description", "subtask")
             else:
                 continue  # Skip less interesting tools
 
             if summary:
-                actions.append(ToolAction(tool_name=tool_name, summary=summary))
+                actions.append(ToolAction(
+                    tool_name=tool_name,
+                    summary=summary,
+                    file_path=_resolve_tool_path(raw_file, workspace_dir),
+                ))
     return actions
+
+
+def _resolve_tool_path(raw_path: str, workspace_dir: Optional[Path]) -> Optional[Path]:
+    """Turn a tool's file_path input into an existing absolute path, if possible."""
+    if not raw_path:
+        return None
+    try:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            if workspace_dir is None:
+                return None
+            p = workspace_dir / p
+        return p if p.is_file() else None
+    except OSError:
+        return None
 
 
 def _get_permission_denials(events: list) -> List[Dict[str, Any]]:
@@ -138,6 +234,7 @@ async def _run_claude_process(
     workspace_dir: Path,
     on_output_update: Optional[Callable[[str], Awaitable[None]]],
     stop_event: Optional[asyncio.Event],
+    profile: UserProfile,
 ) -> tuple:
     """
     Run Claude CLI subprocess and parse stream-json output.
@@ -147,13 +244,14 @@ async def _run_claude_process(
     Returns:
         (events, accumulated_text, exit_code, error, was_stopped)
     """
-    await _claude_semaphore.acquire()
-    logger.debug(f"Acquired Claude semaphore (available: {_claude_semaphore._value})")
+    sem = _get_semaphore()
+    await sem.acquire()
+    logger.debug(f"Acquired Claude semaphore (available: {sem._value})")
     try:
-        return await _run_claude_process_inner(cmd, workspace_dir, on_output_update, stop_event)
+        return await _run_claude_process_inner(cmd, workspace_dir, on_output_update, stop_event, profile)
     finally:
-        _claude_semaphore.release()
-        logger.debug(f"Released Claude semaphore (available: {_claude_semaphore._value})")
+        sem.release()
+        logger.debug(f"Released Claude semaphore (available: {sem._value})")
 
 
 async def _run_claude_process_inner(
@@ -161,10 +259,12 @@ async def _run_claude_process_inner(
     workspace_dir: Path,
     on_output_update: Optional[Callable[[str], Awaitable[None]]],
     stop_event: Optional[asyncio.Event],
+    profile: UserProfile,
 ) -> tuple:
     """Inner implementation of _run_claude_process (without semaphore)."""
     process = await asyncio.create_subprocess_exec(
         *cmd,
+        stdin=asyncio.subprocess.DEVNULL,  # иначе CLI ждёт stdin 3 с, если он не пуст
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(workspace_dir),
@@ -207,12 +307,13 @@ async def _run_claude_process_inner(
             if stop_event and stop_event.is_set():
                 logger.info("Stop requested by user")
                 was_stopped = True
+                _kill(process, profile)  # Kill immediately so read_stderr() gets EOF and exits
                 break
 
             try:
                 line = await asyncio.wait_for(
                     process.stdout.readline(),
-                    timeout=read_timeout
+                    timeout=1.0  # Short poll so stop_event is checked every second
                 )
                 if not line:
                     break
@@ -246,8 +347,12 @@ async def _run_claude_process_inner(
                     logger.debug(f"Non-JSON line from Claude: {decoded_line[:200]}")
 
             except asyncio.TimeoutError:
-                logger.error("No output from Claude CLI for 10 minutes")
-                raise
+                # Check if we've exceeded the no-output timeout
+                if time.time() - last_output_time >= read_timeout:
+                    logger.error("No output from Claude CLI for 10 minutes")
+                    raise
+                # Otherwise just loop back and check stop_event again
+                continue
 
     async def read_stderr():
         while True:
@@ -281,7 +386,7 @@ async def _run_claude_process_inner(
         for r in results:
             if isinstance(r, Exception):
                 # TimeoutError means no output for 10 minutes - kill process
-                process.kill()
+                _kill(process, profile)
                 await process.wait()
                 if isinstance(r, asyncio.TimeoutError):
                     return events, accumulated_text, -1, "Claude CLI не отвечает (10 минут без вывода)", False
@@ -293,19 +398,19 @@ async def _run_claude_process_inner(
             await heartbeat
         except asyncio.CancelledError:
             pass
-        process.kill()
+        _kill(process, profile)
         await process.wait()
         return events, accumulated_text, -1, "Claude CLI превысил лимит времени (30 минут)", False
 
     if was_stopped:
-        process.kill()
+        # Process was already killed inside read_stdout when stop_event was set.
+        # Just wait for it to fully exit — do NOT kill again to avoid double-wait risk.
         await process.wait()
         if on_output_update and accumulated_text:
             try:
                 await on_output_update(accumulated_text)
             except Exception as e:
                 logger.warning(f"Error in final output update callback: {e}")
-        stderr_text = ''.join(stderr_lines)
         return events, accumulated_text, -1, "Остановлено пользователем", True
 
     await process.wait()
@@ -330,10 +435,25 @@ async def _run_claude_process_inner(
             for event in events:
                 if event.get("type") == "result" and event.get("is_error"):
                     errors = event.get("errors", [])
-                    error = "; ".join(errors) if errors else "Unknown error"
+                    if errors:
+                        error = "; ".join(errors)
+                    else:
+                        # CLI puts the human-readable reason in "result";
+                        # "subtype" holds the machine code (e.g. error_during_execution)
+                        error = (
+                            (event.get("result") or "").strip()
+                            or event.get("subtype")
+                            or ""
+                        )
                     break
+        # Last resort: synthetic assistant text (auth failures, API errors)
+        if not error and accumulated_text.strip():
+            error = accumulated_text.strip()[:500]
         if not error:
-            error = f"Claude CLI exited with code {process.returncode}"
+            if process.returncode == -9:
+                error = "Claude CLI был убит OOM killer'ом (недостаточно памяти на сервере)"
+            else:
+                error = f"Claude CLI exited with code {process.returncode}"
     return events, accumulated_text, process.returncode, error, False
 
 
@@ -347,6 +467,34 @@ async def execute_claude(
     on_permission_request: Optional[Callable[[List[Dict[str, Any]]], Awaitable[List[str]]]] = None,
     on_question: Optional[Callable[[Dict[str, Any]], Awaitable[Optional[Dict[int, str]]]]] = None,
     pre_approved_tools: Optional[Set[str]] = None,
+    profile: Optional[UserProfile] = None,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+    mcp_confirm: Optional[Callable[[Dict[str, Any]], Awaitable[Optional[str]]]] = None,
+) -> ClaudeResponse:
+    """Подключения пользователя (MCP) — через локальный шлюз, см. src/connect/gateway.py;
+    mcp_confirm спрашивает подтверждение записи во внешний сервис.
+    """
+    from src.connect import gateway
+    if profile is None:
+        return ClaudeResponse(text="", created_files=[], exit_code=-1, error="execute_claude needs a user profile")
+    try:
+        mcp_run = await gateway.open_run(user_id, profile, mcp_confirm)
+    except Exception as e:
+        logger.error(f"Failed to prepare MCP for user {user_id}: {e}", exc_info=True)
+        mcp_run = None
+    try:
+        return await _execute_claude(
+            message, session_id, user_id, continue_session, on_output_update, stop_event,
+            on_permission_request, on_question, pre_approved_tools, profile, model, effort, mcp_run)
+    finally:
+        if mcp_run is not None:
+            await mcp_run.close()
+
+
+async def _execute_claude(
+    message, session_id, user_id, continue_session, on_output_update, stop_event,
+    on_permission_request, on_question, pre_approved_tools, profile, model, effort, mcp_run,
 ) -> ClaudeResponse:
     """
     Execute Claude CLI with the given message.
@@ -362,32 +510,29 @@ async def execute_claude(
             Receives list of denied tools, returns list of approved tool names.
         on_question: Optional callback for AskUserQuestion tool.
             Receives tool_input dict, returns dict of question_idx->answer or None.
+        profile: whose workspace / unix user to run in (required)
+        model, effort: /model and /effort choices; None = CLI default
 
     Returns:
         ClaudeResponse object
     """
     try:
-        workspace_dir = Path(settings.workspace_dir) / f"user_{user_id}"
+        if profile is None:
+            raise ValueError("execute_claude needs a user profile")
+        workspace_dir = profile.workspace_dir
         workspace_dir.mkdir(parents=True, exist_ok=True)
 
         files_before = await asyncio.to_thread(get_workspace_files, workspace_dir)
 
-        # Safe tools that don't need user approval
-        SAFE_TOOLS = "Read,Glob,Grep,Explore,Task,TaskOutput"
-
         # Combine safe tools with any pre-approved tools (session or always)
-        initial_tools = list(dict.fromkeys(
-            SAFE_TOOLS.split(",") + (list(pre_approved_tools) if pre_approved_tools else [])
-        ))
+        mcp_args = mcp_run.args if mcp_run else ([] if profile.is_owner else ["--strict-mcp-config"])
+        mcp_tools = set(mcp_run.allowed_tools) if mcp_run else set()
+        initial_tools = list(SAFE_TOOLS | (pre_approved_tools or set()) | mcp_tools)
 
         # Build base command
-        cmd = [
-            settings.claude_cli_path,
-            "-p",
-            "--output-format", "stream-json",
-            "--verbose",
-            "--allowedTools", ",".join(initial_tools),
-        ]
+        cmd = _base_cmd(profile, model, effort) + mcp_args
+        if profile.is_owner:
+            cmd += ["--allowedTools", ",".join(initial_tools)]
 
         if continue_session:
             cmd.extend(["--resume", session_id])
@@ -396,11 +541,14 @@ async def execute_claude(
 
         cmd.extend(["--", message])
 
-        logger.info(f"Executing Claude CLI (stream-json): user={user_id}, continue={continue_session}")
+        logger.info(
+            f"Executing Claude CLI (stream-json): user={user_id}, as={profile.run_as or 'owner'}, "
+            f"model={model or 'default'}, effort={effort or 'default'}, continue={continue_session}"
+        )
 
         # First run
         events, accumulated_text, exit_code, error, was_stopped = await _run_claude_process(
-            cmd, workspace_dir, on_output_update, stop_event
+            cmd, workspace_dir, on_output_update, stop_event, profile
         )
 
         if was_stopped:
@@ -420,11 +568,6 @@ async def execute_claude(
                 exit_code=exit_code,
                 error=error
             )
-
-        # Tools to filter out from permission requests (not dangerous)
-        SKIP_PERMISSION_TOOLS = {"EnterPlanMode", "ExitPlanMode",
-                                 "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList",
-                                 "TaskGet", "NotebookEdit"}
 
         # Check for permission denials and retry loop
         for retry in range(MAX_PERMISSION_RETRIES):
@@ -462,9 +605,9 @@ async def execute_claude(
                     logger.info("User did not answer questions (cancelled/timeout)")
                     question_answer_text = "Пользователь не ответил на вопросы, продолжай без ответов."
 
-            # Separate real permission requests from auto-approvable tools
-            real_denials = [d for d in other_denials if d.get("tool_name") not in SKIP_PERMISSION_TOOLS]
-            auto_tools = list({d.get("tool_name") for d in other_denials if d.get("tool_name") in SKIP_PERMISSION_TOOLS})
+            # Separate real permission requests from auto-approvable tools (uses module-level UI_ONLY_TOOLS)
+            real_denials = [d for d in other_denials if d.get("tool_name") not in UI_ONLY_TOOLS]
+            auto_tools = list({d.get("tool_name") for d in other_denials if d.get("tool_name") in UI_ONLY_TOOLS})
 
             logger.info(f"Permission denials (retry {retry+1}): real={[d['tool_name'] for d in real_denials]}, auto={auto_tools}, questions={len(question_denials)}")
 
@@ -492,11 +635,11 @@ async def execute_claude(
                 break
 
             # Combine user-approved + auto-approved + safe tools + pre-approved + AskUserQuestion
-            all_tools = list(dict.fromkeys(
-                approved_tools + auto_tools + SAFE_TOOLS.split(",")
-                + (list(pre_approved_tools) if pre_approved_tools else [])
-                + ["AskUserQuestion"]
-            ))
+            all_tools = list(
+                set(approved_tools) | set(auto_tools) | SAFE_TOOLS
+                | (pre_approved_tools or set()) | mcp_tools
+                | {"AskUserQuestion"}
+            )
             logger.info(f"Retrying with tools: {all_tools}")
 
             # Determine the continuation message
@@ -508,11 +651,7 @@ async def execute_claude(
                 continue_message = "Разрешения выданы, попробуй снова"
 
             # Retry with --resume and --allowedTools
-            retry_cmd = [
-                settings.claude_cli_path,
-                "-p",
-                "--output-format", "stream-json",
-                "--verbose",
+            retry_cmd = _base_cmd(profile, model, effort) + mcp_args + [
                 "--resume", session_id,
                 "--allowedTools", ",".join(all_tools),
                 "--",
@@ -524,7 +663,7 @@ async def execute_claude(
             accumulated_text = ""
 
             events_new, text_new, exit_code, error, was_stopped = await _run_claude_process(
-                retry_cmd, workspace_dir, on_output_update, stop_event
+                retry_cmd, workspace_dir, on_output_update, stop_event, profile
             )
 
             # If retry produced meaningful text, combine with first-run text;
@@ -554,11 +693,26 @@ async def execute_claude(
 
         # Snapshot files after execution
         files_after = await asyncio.to_thread(get_workspace_files, workspace_dir)
-        created_files = list(files_after - files_before)
+        new_files = files_after - files_before
 
-        # Filter out session files and logs
+        # Also collect files explicitly written via Write tool (catches overwrites of existing files)
+        written_files: set[Path] = set()
+        for event in events:
+            if event.get("type") != "assistant":
+                continue
+            for block in event.get("message", {}).get("content", []):
+                if block.get("type") == "tool_use" and block.get("name") == "Write":
+                    raw_path = block.get("input", {}).get("file_path", "")
+                    if raw_path:
+                        p = Path(raw_path)
+                        if not p.is_absolute():
+                            p = workspace_dir / p
+                        if p.exists():
+                            written_files.add(p)
+
+        all_files = new_files | written_files
         created_files = [
-            f for f in created_files
+            f for f in all_files
             if not any(part.startswith('.claude') for part in f.parts)
             and f.suffix not in ['.log', '.tmp']
         ]
@@ -567,7 +721,7 @@ async def execute_claude(
             logger.info(f"Created files: {[str(f) for f in created_files]}")
 
         # Extract tool activity log
-        tool_actions = _extract_tool_actions(events)
+        tool_actions = _extract_tool_actions(events, workspace_dir)
 
         return ClaudeResponse(
             text=result_text,

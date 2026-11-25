@@ -19,10 +19,17 @@ class Session:
         self.user_id = user_id
         self.session_id = session_id or str(uuid.uuid4())
         self.messages = []
-        self.working_directory = str(Path(settings.workspace_dir) / f"user_{user_id}")
+        self.working_directory = str(Path(settings.workspace_dir))
         self.last_activity = datetime.now()
         self.created_at = datetime.now()
         self.approved_tools: set = set()  # Tools approved for the lifetime of this session
+        # Поля, которые бот сам не трогает, но обязан сохранять при перезаписи
+        # (их ставит веб-интерфейс, src/web): title, tg_synced, cli_started.
+        self.extra: Dict[str, Any] = {}
+
+    @property
+    def title(self) -> Optional[str]:
+        return self.extra.get("title")
 
     def add_message(self, role: str, content: str, metadata: Optional[Dict[str, Any]] = None):
         """Add a message to the session history."""
@@ -38,6 +45,7 @@ class Session:
     def to_dict(self) -> Dict[str, Any]:
         """Convert session to dictionary."""
         return {
+            **self.extra,
             "user_id": self.user_id,
             "session_id": self.session_id,
             "messages": self.messages,
@@ -46,6 +54,9 @@ class Session:
             "created_at": self.created_at.isoformat(),
             "approved_tools": list(self.approved_tools),
         }
+
+    _CORE_KEYS = frozenset({"user_id", "session_id", "messages", "working_directory",
+                            "last_activity", "created_at", "approved_tools"})
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Session":
@@ -56,6 +67,7 @@ class Session:
         session.last_activity = datetime.fromisoformat(data["last_activity"])
         session.created_at = datetime.fromisoformat(data.get("created_at", data["last_activity"]))
         session.approved_tools = set(data.get("approved_tools", []))
+        session.extra = {k: v for k, v in data.items() if k not in cls._CORE_KEYS}
         return session
 
     def is_expired(self) -> bool:
@@ -64,7 +76,9 @@ class Session:
         return datetime.now() - self.last_activity > timeout
 
     def preview(self) -> str:
-        """Get a short preview of the session (first user message)."""
+        """Get a short preview of the session (title, else first user message)."""
+        if self.title:
+            return self.title
         for msg in self.messages:
             if msg.get("role") == "user":
                 content = msg.get("content", "")
@@ -112,6 +126,33 @@ class SessionManager:
         except Exception as e:
             logger.error(f"Failed to save always_approved for user {user_id}: {e}")
 
+    def _prefs_path(self, user_id: int) -> Path:
+        return self._user_dir(user_id) / "prefs.json"
+
+    def load_prefs(self, user_id: int) -> Dict[str, Any]:
+        """Per-user settings that outlive sessions (/model, /effort)."""
+        path = self._prefs_path(user_id)
+        if path.exists():
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.error(f"Failed to load prefs for user {user_id}: {e}")
+        return {}
+
+    def set_pref(self, user_id: int, key: str, value: Optional[str]):
+        """Set (or with None, clear) one preference."""
+        prefs = self.load_prefs(user_id)
+        if value is None:
+            prefs.pop(key, None)
+        else:
+            prefs[key] = value
+        try:
+            with open(self._prefs_path(user_id), 'w', encoding='utf-8') as f:
+                json.dump(prefs, f, indent=2)
+        except Exception as e:
+            logger.error(f"Failed to save prefs for user {user_id}: {e}")
+
     def _session_path(self, user_id: int, session_id: str) -> Path:
         return self._user_dir(user_id) / f"{session_id}.json"
 
@@ -127,8 +168,11 @@ class SessionManager:
 
     def _save_index(self, user_id: int, index: Dict[str, Any]):
         path = self._index_path(user_id)
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(index, f, indent=2, ensure_ascii=False)
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(index, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            logger.error(f"Failed to save session index for user {user_id}: {e}")
 
     def _migrate_legacy(self, user_id: int):
         """Migrate from old single-file format to new multi-session format."""
@@ -272,6 +316,44 @@ class SessionManager:
         except Exception as e:
             logger.error(f"Failed to load session {target_id}: {e}", exc_info=True)
             return None
+
+    # --- для веб-интерфейса: конкретная сессия по точному id, без смены активной в боте ---
+
+    def load_session(self, user_id: int, session_id: str) -> Optional[Session]:
+        """Load one of the user's sessions by exact id (None if it isn't theirs)."""
+        if session_id not in self._load_index(user_id).get("session_ids", []):
+            return None
+        path = self._session_path(user_id, session_id)
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return Session.from_dict(json.load(f))
+        except FileNotFoundError:
+            return None
+        except Exception as e:
+            logger.error(f"Failed to load session {session_id}: {e}", exc_info=True)
+            return None
+
+    def create_detached_session(self, user_id: int) -> Session:
+        """New session listed for /switch, but not made the bot's active one."""
+        self._migrate_legacy(user_id)
+        session = Session(user_id)
+        self.save_session(session)
+        index = self._load_index(user_id)
+        index.setdefault("session_ids", []).append(session.session_id)
+        self._save_index(user_id, index)
+        return session
+
+    def delete_session(self, user_id: int, session_id: str) -> bool:
+        index = self._load_index(user_id)
+        if session_id not in index.get("session_ids", []):
+            return False
+        index["session_ids"] = [s for s in index["session_ids"] if s != session_id]
+        if index.get("active_session_id") == session_id:
+            index["active_session_id"] = None
+        self._save_index(user_id, index)
+        self._session_path(user_id, session_id).unlink(missing_ok=True)
+        logger.info(f"Deleted session {session_id} of user {user_id}")
+        return True
 
     def list_sessions(self, user_id: int) -> List[Tuple[Session, bool]]:
         """

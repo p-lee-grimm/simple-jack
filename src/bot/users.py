@@ -1,0 +1,146 @@
+"""Who may talk to the bot, and where each user's Claude runs.
+
+The owner (ALLOWED_USERNAME) runs Claude as the bot's own unix user, in
+WORKSPACE_DIR, with per-tool approval buttons.
+
+Guests (GUEST_USERS) run Claude as a separate unprivileged unix user via
+`sudo -u`, with every tool allowed. The OS keeps them inside their folder:
+the guest unix user has no access to /home/admin (ACL `u:<guest>:---`), so
+even Bash can't read the owner's files. The bot itself still runs as admin,
+so anything it does inside a guest folder on the guest's behalf (copying an
+uploaded file in, sending a file out) goes through `sudo -u <guest>` too —
+otherwise a symlink planted in the folder would make the bot read or
+overwrite the owner's files.
+"""
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Optional
+
+from config.settings import settings
+
+
+@dataclass(frozen=True)
+class UserProfile:
+    username: str
+    workspace_dir: Path
+    run_as: Optional[str] = None  # unix user for guests; None = the bot's own user
+
+    @property
+    def is_owner(self) -> bool:
+        return self.run_as is None
+
+    @property
+    def cli_path(self) -> str:
+        return settings.claude_cli_path if self.is_owner else settings.guest_claude_cli_path
+
+    def contains(self, path: Path) -> bool:
+        """True if the path, symlinks resolved, lies inside this user's workspace."""
+        try:
+            return path.resolve().is_relative_to(self.workspace_dir.resolve())
+        except (OSError, RuntimeError):
+            return False
+
+
+def _parse_guests(raw: str) -> Dict[str, UserProfile]:
+    """GUEST_USERS=tg_username:unix_user:/abs/workspace[,more...]"""
+    guests = {}
+    for item in filter(None, (s.strip() for s in raw.split(","))):
+        username, unix_user, workspace = item.split(":", 2)
+        guests[username.lstrip("@")] = UserProfile(
+            username=username.lstrip("@"),
+            workspace_dir=Path(workspace),
+            run_as=unix_user,
+        )
+    return guests
+
+
+_OWNER = UserProfile(settings.allowed_username, Path(settings.workspace_dir))
+_GUESTS = _parse_guests(settings.guest_users)
+
+
+def get_profile(username: Optional[str]) -> Optional[UserProfile]:
+    if not username:
+        return None
+    if username == _OWNER.username:
+        return _OWNER
+    return _GUESTS.get(username)
+
+
+def is_allowed(username: Optional[str]) -> bool:
+    return get_profile(username) is not None
+
+
+def is_owner(username: Optional[str]) -> bool:
+    return username is not None and username == _OWNER.username
+
+
+def all_usernames() -> list:
+    return [_OWNER.username, *_GUESTS]
+
+
+def _sudo(run_as: str, *argv: str) -> list:
+    return ["sudo", "-n", "-u", run_as, "--", *argv]
+
+
+def write_file_as(profile: UserProfile, src: Path, dest: Path) -> None:
+    """Copy src (bot-readable) to dest as the profile's unix user."""
+    if profile.is_owner:
+        import shutil
+        shutil.copyfile(src, dest)
+        return
+    with open(src, "rb") as f:
+        subprocess.run(
+            _sudo(profile.run_as, "sh", "-c", 'cat > "$1"', "_", str(dest)),
+            stdin=f, check=True, capture_output=True, timeout=60,
+        )
+
+
+def read_file_as(profile: UserProfile, path: Path) -> bytes:
+    """Read a file with the profile's own permissions."""
+    if profile.is_owner:
+        return path.read_bytes()
+    result = subprocess.run(
+        _sudo(profile.run_as, "cat", "--", str(path)),
+        check=True, capture_output=True, timeout=60,
+    )
+    return result.stdout
+
+
+GUEST_TOKEN_DIR = ".config/claude-bot"
+
+
+def sync_guest_tokens() -> None:
+    """Положить токен подписки (CLAUDE_CODE_OAUTH_TOKEN бота) каждому гостю в файл.
+
+    Раньше токен шёл через `sudo --preserve-env`, и sudo записывал его значение
+    в журнал. Теперь его читает лаунчер settings.guest_launcher из
+    ~/.config/claude-bot/oauth-token гостя (600, владелец — гость). Пишем через
+    stdin, чтобы значение не попало ни в аргументы, ни в лог sudo.
+    Гость и раньше мог прочитать токен из окружения своего процесса — новой
+    утечки к нему нет.
+    """
+    import logging
+    import os
+    log = logging.getLogger(__name__)
+    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+    if not token:
+        return
+    for profile in _GUESTS.values():
+        script = ('umask 077; t=$(cat); mkdir -p "$HOME/{d}" && f="$HOME/{d}/oauth-token" && '
+                  '{{ [ "$(cat "$f" 2>/dev/null)" = "$t" ] || printf %s "$t" > "$f"; }}'
+                  ).format(d=GUEST_TOKEN_DIR)
+        try:
+            subprocess.run(["sudo", "-n", "-u", profile.run_as, "-H", "--", "sh", "-c", script],
+                           input=token.encode(), check=True, capture_output=True, timeout=20)
+        except Exception as e:
+            log.error(f"Failed to sync Claude token for guest {profile.run_as}: {e}")
+
+
+def kill_all_processes(profile: UserProfile) -> None:
+    """Kill every process of a guest unix user (the bot can't signal them directly)."""
+    if profile.is_owner:
+        return
+    subprocess.run(["sudo", "-n", "pkill", "-KILL", "-u", profile.run_as],
+                   capture_output=True, timeout=10)

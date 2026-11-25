@@ -117,18 +117,26 @@ def markdown_to_telegram_html(text: str) -> str:
     # - item or * item at line start (with optional leading spaces)
     text = re.sub(r'^([ \t]*)[-*]\s+', r'\1• ', text, flags=re.MULTILINE)
 
-    # Phase 4: Links BEFORE escaping (URLs contain & and other chars)
-    # Support balanced parentheses in URLs: [text](url(with_parens))
+    # Phase 4: Links BEFORE escaping (URLs contain & and other chars).
+    # Only http/https URLs are rendered as <a> tags; anything else (javascript:,
+    # data:, ftp:, bare paths, etc.) is rendered as plain escaped text to prevent
+    # XSS vectors in downstream renderers and prompt-injected content.
     def replace_link(match):
         link_text = match.group(1)
         url = match.group(2)
         escaped_text = html.escape(link_text)
+        if not re.match(r'^https?://', url, re.IGNORECASE):
+            # Non-http URL — render as plain text, not a clickable link
+            return _placeholder(f"{escaped_text} ({html.escape(url, quote=True)})")
         escaped_url = html.escape(url, quote=True)
         return _placeholder(f'<a href="{escaped_url}">{escaped_text}</a>')
 
     text = re.sub(r'\[([^\]]+)\]\(((?:[^()]+|\([^()]*\))+)\)', replace_link, text)
 
-    # Phase 4b: Convert <br> tags to newlines (Claude sometimes outputs these)
+    # Phase 4b: Convert <br> tags to newlines (Claude sometimes outputs these).
+    # This runs BEFORE html.escape so the <br> is consumed here as a newline
+    # rather than being escaped to &lt;br&gt;. <br> inside code spans is already
+    # in a placeholder from Phase 2 and is unaffected.
     text = re.sub(r'<br\s*/?>', '\n', text, flags=re.IGNORECASE)
 
     # Phase 5: Escape HTML in remaining text

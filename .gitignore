@@ -5,3 +5,5 @@ workspace/
 __pycache__/
 *.log
 .DS_Store
+.env.botapi
+.env.bak*

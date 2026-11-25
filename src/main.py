@@ -1,5 +1,7 @@
 """Main entry point for the Telegram bot."""
 
+import sys
+
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -8,21 +10,39 @@ from telegram.ext import (
     filters
 )
 from telegram.request import HTTPXRequest
-from config.settings import settings
+
+# Validate configuration early so a missing/invalid .env gives a clear error
+# message rather than a raw pydantic ValidationError traceback on stderr.
+try:
+    from config.settings import settings
+except Exception as e:
+    print(f"[FATAL] Configuration error — check your .env file: {e}", file=sys.stderr)
+    sys.exit(1)
+
 from src.bot.handlers import (
     start_command,
     help_command,
     reset_command,
     switch_command,
+    login_command,
+    cancel_login_command,
+    model_command,
+    effort_command,
+    otp_command,
+    connect_command,
+    pref_button_callback,
+    switch_page_callback,
     text_message_handler,
     photo_handler,
     document_handler,
     stop_button_callback,
     permission_button_callback,
     question_button_callback,
-    download_button_callback,
+    file_button_callback,
+    file_page_callback,
 )
-from src.bot.filters import allowed_user_filter
+from src.bot.filters import allowed_user_filter, owner_filter
+from src.bot.users import all_usernames, sync_guest_tokens
 from src.utils.logger import setup_logger
 
 
@@ -32,9 +52,10 @@ logger = setup_logger(__name__)
 def main():
     """Initialize and run the bot."""
     logger.info("Starting Telegram bot...")
-    logger.info(f"Allowed username: {settings.allowed_username}")
+    logger.info(f"Allowed usernames: {', '.join(all_usernames())}")
     logger.info(f"Claude CLI path: {settings.claude_cli_path}")
     logger.info(f"Workspace directory: {settings.workspace_dir}")
+    sync_guest_tokens()
 
     # Create application with retry logic for network errors
     request = HTTPXRequest(
@@ -44,13 +65,34 @@ def main():
         connect_timeout=10.0,
         pool_timeout=5.0,
     )
-    application = (
+    builder = (
         Application.builder()
         .token(settings.telegram_bot_token)
         .request(request)
         .concurrent_updates(True)
-        .build()
     )
+    if settings.telegram_local_mode:
+        # локальный Bot API сервер отдаёт файлы без потолка в 20 МБ
+        builder = (
+            builder
+            .base_url(settings.telegram_api_base_url)
+            .base_file_url(settings.telegram_api_base_file_url)
+            .local_mode(True)
+        )
+        logger.info(f"Local Bot API server: {settings.telegram_api_base_url}")
+    logger.info(f"Max incoming file size: {settings.max_download_mb} MB")
+    if settings.web_enabled:
+        # веб-интерфейс живёт в том же event loop: общие сессии и блокировки без IPC
+        from src.web import server as web_server
+
+        async def _start_web(app):
+            await web_server.start()
+
+        async def _stop_web(app):
+            await web_server.stop_server()
+
+        builder = builder.post_init(_start_web).post_shutdown(_stop_web)
+    application = builder.build()
 
     # Register command handlers (with user filter)
     application.add_handler(
@@ -65,6 +107,24 @@ def main():
     application.add_handler(
         CommandHandler("switch", switch_command, filters=allowed_user_filter)
     )
+    application.add_handler(
+        CommandHandler("login", login_command, filters=owner_filter)
+    )
+    application.add_handler(
+        CommandHandler("cancel_login", cancel_login_command, filters=owner_filter)
+    )
+    application.add_handler(
+        CommandHandler("model", model_command, filters=allowed_user_filter)
+    )
+    application.add_handler(
+        CommandHandler("otp", otp_command, filters=allowed_user_filter)
+    )
+    application.add_handler(
+        CommandHandler("connect", connect_command, filters=allowed_user_filter)
+    )
+    application.add_handler(
+        CommandHandler("effort", effort_command, filters=allowed_user_filter)
+    )
 
     # Register callback query handlers (for inline buttons)
     application.add_handler(
@@ -77,7 +137,16 @@ def main():
         CallbackQueryHandler(question_button_callback, pattern="^q_")
     )
     application.add_handler(
-        CallbackQueryHandler(download_button_callback, pattern="^dl_")
+        CallbackQueryHandler(switch_page_callback, pattern="^sw_")
+    )
+    application.add_handler(
+        CallbackQueryHandler(file_button_callback, pattern="^f_")
+    )
+    application.add_handler(
+        CallbackQueryHandler(file_page_callback, pattern="^fp_")
+    )
+    application.add_handler(
+        CallbackQueryHandler(pref_button_callback, pattern="^pref_")
     )
 
     # Register message handlers (with user filter)

@@ -1,19 +1,22 @@
 """Custom Telegram filters."""
 
-from telegram import Update
 from telegram.ext import filters
-from config.settings import settings
+from src.bot.users import is_allowed, is_owner
 
 
 class AllowedUserFilter(filters.MessageFilter):
-    """Filter that only allows messages from the configured username."""
+    """Owner and configured guests."""
 
     def filter(self, message):
-        """Check if message is from allowed user."""
-        if not message.from_user:
-            return False
-        return message.from_user.username == settings.allowed_username
+        return bool(message.from_user) and is_allowed(message.from_user.username)
 
 
-# Create filter instance
+class OwnerFilter(filters.MessageFilter):
+    """Only the owner (e.g. /login re-authorizes the CLI for everyone)."""
+
+    def filter(self, message):
+        return bool(message.from_user) and is_owner(message.from_user.username)
+
+
 allowed_user_filter = AllowedUserFilter()
+owner_filter = OwnerFilter()

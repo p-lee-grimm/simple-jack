@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f7f5ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1f1e1c" media="(prefers-color-scheme: dark)">
+<meta name="robots" content="noindex">
+<title>Claude</title>
+<link rel="icon" href="static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="static/style.css?v=3">
+</head>
+<body>
+
+<div id="boot" class="boot"><div class="spinner"></div></div>
+
+<section id="login" class="login" hidden>
+  <div class="login-card">
+    <div class="login-logo">✳</div>
+    <h1>Вход</h1>
+    <p class="muted">Отправь боту <a href="https://t.me/SimpleJackRobot" target="_blank" rel="noopener">@SimpleJackRobot</a>
+      команду <code>/otp</code> и нажми шесть эмодзи из ответа по порядку.</p>
+    <div class="otp-slots" id="otp-slots" aria-live="polite"></div>
+    <div class="emoji-grid" id="emoji-grid" role="group" aria-label="Эмодзи-циферблат"></div>
+    <div class="login-actions">
+      <button type="button" class="btn-ghost" id="otp-back">⌫ Стереть</button>
+      <button type="button" class="btn-ghost" id="otp-clear">Сбросить</button>
+    </div>
+    <p class="login-error" id="login-error" role="alert"></p>
+  </div>
+</section>
+
+<div id="app" class="app" hidden>
+  <aside id="sidebar" class="sidebar">
+    <div class="sidebar-head">
+      <span class="brand">✳ Claude</span>
+      <button type="button" class="icon-btn" id="sidebar-close" title="Скрыть">✕</button>
+    </div>
+    <button type="button" class="new-chat" id="new-chat">＋ Новый диалог</button>
+    <nav class="conv-list" id="conv-list"></nav>
+    <button type="button" class="side-link" id="open-connections">🔌 Подключения</button>
+    <div class="sidebar-foot">
+      <span class="who" id="who"></span>
+      <button type="button" class="btn-ghost small" id="logout">Выйти</button>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <main class="main" id="main">
+    <header class="topbar">
+      <button type="button" class="icon-btn" id="sidebar-open" title="Диалоги">☰</button>
+      <div class="title" id="title" title="Переименовать">Новый диалог</div>
+      <div class="top-actions">
+        <button type="button" class="icon-btn" id="rename" title="Переименовать" hidden>✎</button>
+        <button type="button" class="icon-btn" id="delete" title="Удалить диалог" hidden>🗑</button>
+      </div>
+    </header>
+
+    <div class="scroll" id="scroll">
+      <div class="thread" id="thread"></div>
+      <div class="empty" id="empty" hidden>
+        <div class="empty-logo">✳</div>
+        <h2 id="empty-hello">Чем займёмся?</h2>
+        <p class="muted" id="empty-hint"></p>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <button type="button" class="to-bottom" id="to-bottom" hidden title="Вниз">↓</button>
+      <div class="banner" id="banner" hidden></div>
+      <form class="composer" id="composer">
+        <div class="attachments" id="attachments"></div>
+        <textarea id="input" rows="1" placeholder="Напиши Claude…" autocomplete="off"></textarea>
+        <div class="composer-bar">
+          <button type="button" class="icon-btn" id="attach" title="Прикрепить файл">📎</button>
+          <input type="file" id="file-input" multiple hidden>
+          <select id="model" title="Модель"></select>
+          <select id="effort" title="Effort"></select>
+          <span class="spacer"></span>
+          <button type="button" class="stop-btn" id="stop" hidden title="Остановить">■</button>
+          <button type="submit" class="send-btn" id="send" title="Отправить">↑</button>
+        </div>
+      </form>
+      <div class="drop" id="drop" hidden>Отпусти, чтобы прикрепить</div>
+    </div>
+  </main>
+</div>
+
+<div class="modal" id="connections" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="conn-title">
+    <div class="modal-head">
+      <h2 id="conn-title">Подключения</h2>
+      <button type="button" class="icon-btn" id="conn-close" title="Закрыть">✕</button>
+    </div>
+    <p class="muted small">Claude работает с подключёнными сервисами и в боте, и здесь. Читает сам,
+      а создавать, менять и удалять будет только после твоего «Разрешить».</p>
+    <div id="conn-list" class="conn-list"></div>
+  </div>
+</div>
+
+<script src="static/app.js?v=3"></script>
+</body>
+</html>

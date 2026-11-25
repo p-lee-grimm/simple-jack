@@ -163,3 +163,129 @@ The `.env` file contains:
 - Bot token stored in .env with 600 permissions
 - Isolated workspaces per user
 - Logging of all actions
+
+## Файлы больше 20 МБ
+
+Облачный `api.telegram.org` не отдаёт боту файлы больше 20 МБ — `getFile` отвечает
+`File is too big`. Чтобы принимать до 50 МБ, нужен локальный Bot API сервер.
+
+1. Получи `api_id` и `api_hash` на https://my.telegram.org → API development tools.
+2. Подними сервер:
+   ```
+   TELEGRAM_API_ID=... TELEGRAM_API_HASH=... \
+     docker compose -f docker-compose.botapi.yml up -d
+   ```
+3. Разлогинь бота из облака (иначе локальный сервер его не примет):
+   ```
+   curl -s "https://api.telegram.org/bot<ТОКЕН>/logOut"
+   ```
+4. Допиши в `.env`:
+   ```
+   TELEGRAM_LOCAL_MODE=true
+   TELEGRAM_API_BASE_URL=http://127.0.0.1:8081/bot
+   TELEGRAM_API_BASE_FILE_URL=http://127.0.0.1:8081/file/bot
+   MAX_DOWNLOAD_MB=50
+   ```
+5. `sudo systemctl restart claude-telegram-bot`
+
+Вернуться в облако: убрать эти строки из `.env`, вызвать `logOut` уже на локальном
+сервере (`curl "http://127.0.0.1:8081/bot<ТОКЕН>/logOut"`) и перезапустить бота.
+
+## Гости
+
+`GUEST_USERS=tg_username:unix_user:/home/unix_user/workspace` в `.env` пускает в бота
+ещё людей. У гостя Claude запускается через `sudo -u unix_user` со всеми инструментами
+(`--dangerously-skip-permissions`), а за пределы папки его не пускают права ОС:
+
+```
+sudo useradd -m -d /home/ulya -s /usr/sbin/nologin ulya
+sudo -u ulya mkdir /home/ulya/workspace && sudo chmod 700 /home/ulya
+sudo setfacl -R -m u:admin:rwX,d:u:admin:rwX,d:u:ulya:rwX /home/ulya   # бот видит её папку
+sudo setfacl -m u:ulya:--- /home/admin                                 # она — нет
+sudo cp ~/.local/share/claude/versions/<версия> /opt/claude/claude     # CLI вне /home/admin
+sudo -u ulya tee /home/ulya/workspace/CLAUDE.md < config/guest-CLAUDE.md >/dev/null  # память
+printf '# Память\n\n_Пока пусто._\n' | sudo -u ulya tee /home/ulya/workspace/memory.md >/dev/null
+```
+
+`CLAUDE.md` в папке гостя подключает `memory.md` через `@memory.md` и велит Claude
+вести там долговременную память (аналог памяти в приложении Claude): файл лежит в
+папке гостя, гость видит его и может поправить сам.
+
+Копия CLI в `/opt/claude` не обновляется сама — после обновления своего `claude`
+скопируй его туда заново. `/login` доступен только владельцу: вход один на всех.
+
+## /model и /effort
+
+Выбор хранится у каждого пользователя свой (`data/sessions/user_<id>/prefs.json`)
+и передаётся в CLI как `--model fable|opus|sonnet|haiku` (алиас = последняя версия
+семейства) и `--effort low|medium|high|xhigh|max`. «По умолчанию» — флаг не передаётся.
+
+## Веб-интерфейс (/otp)
+
+Те же диалоги в браузере: https://a-maksimov.me/simplejack/apps/claude/ (код — `src/web/`).
+Сервер aiohttp поднимается в том же процессе и event loop, что и бот (`post_init`),
+слушает `127.0.0.1:8770`; nginx срезает префикс и проксирует (`proxy_buffering off` — ради SSE).
+
+- **Вход.** `/otp` в боте выдаёт код из 6 эмодзи (живёт 5 минут, одноразовый, новый
+  отменяет старый); на странице его набирают на циферблате 6×6. Каждая неверная попытка
+  засчитывается всем живым кодам (5 — и они сгорают), плюс 10 неудач на IP за 15 минут.
+  Сессия браузера — 30 дней, на диске только sha256 токена (`data/web_sessions.json`).
+  Пускает тех же, кого бот: владельца и `GUEST_USERS`; убрали гостя — пропал и вход.
+- **Живой процесс.** В отличие от бота (`claude -p` на сообщение), веб держит процесс
+  CLI на диалог: `--input-format stream-json --permission-prompt-tool stdio
+  --include-partial-messages`. Поэтому сообщение, отправленное посреди ответа,
+  Claude подхватывает в том же ходе; разрешения и `AskUserQuestion` приходят
+  карточками и ждут ответа, не обрывая ход; «Стоп» — control-запрос `interrupt`.
+  После ответа процесс ждёт `WEB_IDLE_SECONDS` (180) и закрывается; живых не больше
+  `WEB_MAX_LIVE` (2) — каждый ~250 МБ.
+- **Общие диалоги.** Веб пишет в те же `data/sessions/user_<id>/<sid>.json`
+  (`metadata.source="web"`) и запускает CLI с тем же session_id, так что контекст
+  общий. Один диалог не может отвечать в двух местах сразу (`src/claude/busy.py`):
+  бот перед запуском закрывает простаивающий веб-процесс или отказывает, если там идёт
+  генерация. Чего бот не видел, он показывает сводкой «Пока ты был в вебе» перед
+  следующим ответом в этом диалоге и после `/switch` (поле `tg_synced`).
+  Веб не меняет активный диалог бота.
+- **Права.** Владельцу — кнопки «Разрешить / Для этого диалога / Всегда / Отклонить»
+  (те же `approved_tools` и `always_approved.json`, что в боте). Гости — как в боте,
+  `--dangerously-skip-permissions` и изоляция ОС; файлы скачивают только из своей папки
+  и только своими правами (`read_file_as`).
+
+## Токен подписки у гостей
+
+Гостевой Claude запускается как `sudo -u <гость> -H -- /opt/claude/guest-claude …`.
+Лаунчер (root, 755) берёт `CLAUDE_CODE_OAUTH_TOKEN` из `~/.config/claude-bot/oauth-token`
+гостя, а бот при старте раскладывает туда токен из своего окружения
+(`users.sync_guest_tokens`, через stdin). Раньше токен шёл через
+`sudo --preserve-env`, и sudo записывал его **значение** в journald и `auth.log`.
+Ничего секретного в аргументы sudo не класть — они все попадают в лог.
+Новый гость: лаунчер общий, файл токена появится после рестарта бота.
+
+## Подключения (MCP): Notion и др.
+
+`/connect` в боте → страница «Подключения» в вебе → OAuth сервиса. Код — `src/connect/`.
+
+- **OAuth** (`oauth.py`): discovery по спецификации MCP Authorization, динамическая
+  регистрация клиента (один раз, `data/connections/clients/`), PKCE. Токены —
+  `data/connections/user_<id>/<provider>.json` (600, admin). Возврат —
+  `…/apps/claude/oauth/<provider>/callback`; кука там не придёт (SameSite=Strict
+  при кросс-сайтовом возврате), пользователя определяет одноразовый `state`.
+- **Шлюз** (`gateway.py`): CLI получает `--mcp-config` с `http://127.0.0.1:8770/mcp/<p>`
+  и одноразовым ключом запуска (`X-MCP-Run`); настоящий токен подставляет и
+  обновляет шлюз. Конфиг гостя пишется в его `~/.config/claude-bot/` и удаляется
+  после процесса. Снаружи `/mcp` закрыт (запрос с `X-Real-IP` от nginx → 403).
+- **Права:** инструменты с `annotations.readOnlyHint` — без вопросов, остальные —
+  подтверждение («Разрешить / В этом диалоге / Отклонить») в вебе карточкой или в
+  Telegram сообщением, **и у гостей тоже** — их `--dangerously-skip-permissions`
+  тут не помогает: без шлюза у Claude нет токена.
+- Гостям добавляется `--strict-mcp-config`. Владельцу — нет: у него свои
+  коннекторы claude.ai (из его входа в CLI), а гостевой `setup-token` их не тянет.
+- Новый провайдер — запись в `oauth.PROVIDERS` (если у сервиса удалённый MCP с OAuth).
+- **Google Drive / Docs / Sheets** — без удалённого MCP: сервер встроен в шлюз
+  (`google_mcp.py`, REST API токеном пользователя, без отдельного процесса).
+  OAuth-клиент — `GOOGLE_CLIENT_ID/SECRET` в `.env` (проект blin-blinsky, общий с
+  cal-available в simplejack; redirect `…/apps/claude/oauth/google/callback`), scope
+  `drive`. Инструменты: поиск, чтение (Doc → Markdown, Sheet → значения листов),
+  создание документа из Markdown и таблицы, дописать/заменить в документе,
+  записать/добавить строки в таблицу, папки, переименовать/переместить.
+  **Удаления и смены доступа нет нарочно.** Сервисный аккаунт проекта для этого
+  не годится: у него нет места на Диске, а личные файлы людей ему не видны.

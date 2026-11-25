@@ -5,14 +5,35 @@ import shutil
 from pathlib import Path
 from typing import Optional
 from telegram import PhotoSize, Document
+from telegram.error import BadRequest
 from PIL import Image
 from config.settings import settings
+from src.bot.users import UserProfile, write_file_as
 from src.utils.logger import setup_logger
 
 
 logger = setup_logger(__name__)
 
 MAX_IMAGE_DIMENSION = 1600  # Claude API limit is 2000 for multi-image, keep margin
+
+
+class FileTooBig(Exception):
+    """Файл больше того, что Bot API отдаёт боту."""
+
+    def __init__(self, size_bytes: Optional[int] = None):
+        self.size_bytes = size_bytes
+        super().__init__("file is too big")
+
+
+def human_size(size_bytes: Optional[int]) -> str:
+    if not size_bytes:
+        return "неизвестного размера"
+    value = float(size_bytes)
+    for unit in ("Б", "КБ", "МБ"):
+        if value < 1024:
+            return f"{value:.0f} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} ГБ"
 
 
 def resize_image_if_needed(file_path: Path) -> None:
@@ -86,12 +107,24 @@ async def download_document(document: Document, user_id: int) -> Optional[Path]:
         user_media_dir = settings.media_dir / f"user_{user_id}"
         user_media_dir.mkdir(parents=True, exist_ok=True)
 
-        # Get file
-        file = await document.get_file()
+        # Размер известен заранее — не тратим вызов на заведомо большой файл
+        if document.file_size and document.file_size > settings.max_download_bytes:
+            raise FileTooBig(document.file_size)
 
-        # Use original filename if available, strip directory components
+        # Get file
+        try:
+            file = await document.get_file()
+        except BadRequest as e:
+            if "too big" in str(e).lower():
+                raise FileTooBig(document.file_size) from e
+            raise
+
+        # Use original filename if available, strip directory components.
+        # Prefix with file_unique_id to prevent silent overwrites when two
+        # documents with the same name are sent in the same session.
         raw_name = document.file_name or f"document_{file.file_unique_id}"
-        filename = Path(raw_name).name
+        base_name = Path(raw_name)
+        filename = f"{base_name.stem}_{file.file_unique_id}{base_name.suffix}"
         file_path = user_media_dir / filename
 
         # Download
@@ -100,30 +133,33 @@ async def download_document(document: Document, user_id: int) -> Optional[Path]:
 
         return file_path
 
+    except FileTooBig:
+        raise
     except Exception as e:
         logger.error(f"Failed to download document: {e}", exc_info=True)
         return None
 
 
-def copy_to_workspace(file_path: Path, user_id: int) -> Optional[Path]:
+def copy_to_workspace(file_path: Path, user_id: int, profile: "UserProfile") -> Optional[Path]:
     """
     Copy file to user's workspace directory.
 
-    Args:
-        file_path: Path to file to copy
-        user_id: User ID
+    The owner gets a user_<id> subfolder of the shared workspace; a guest's
+    whole workspace is already theirs, so the file lands right in it, written
+    as the guest's unix user (see src/bot/users.py for why).
 
     Returns:
         Path to file in workspace or None if failed
     """
     try:
-        # Create user workspace directory
-        user_workspace = Path(settings.workspace_dir) / f"user_{user_id}"
-        user_workspace.mkdir(parents=True, exist_ok=True)
+        if profile.is_owner:
+            user_workspace = profile.workspace_dir / f"user_{user_id}"
+            user_workspace.mkdir(parents=True, exist_ok=True)
+        else:
+            user_workspace = profile.workspace_dir
 
-        # Copy file
         dest_path = user_workspace / file_path.name
-        shutil.copy2(file_path, dest_path)
+        write_file_as(profile, file_path, dest_path)
 
         logger.info(f"Copied {file_path} to workspace: {dest_path}")
         return dest_path

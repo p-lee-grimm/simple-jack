@@ -17,7 +17,7 @@ def split_message(text: str, is_html: bool = False) -> List[str]:
     if len(text) <= MAX_MESSAGE_LENGTH:
         return [text]
 
-    # Reserve space for part number headers like "[xx/xx]\n\n" (up to 12 chars)
+    # Reserve space for part number headers like "[xx/xx]\n\n" — covers up to [99/99]\n\n (11 chars).
     PART_HEADER_OVERHEAD = 12
     effective_max = MAX_MESSAGE_LENGTH - PART_HEADER_OVERHEAD
 
@@ -31,7 +31,10 @@ def split_message(text: str, is_html: bool = False) -> List[str]:
     for i, line in enumerate(lines):
         # Detect code block boundaries
         if is_html:
-            opens_code = bool(re.search(r'<pre(?:>|<code)', line))
+            # <pre> is a prefix of both <pre> (tables) and <pre><code...> (fenced code),
+            # so matching <pre> is sufficient. The previous r'<pre(?:>|<code)' had a dead
+            # branch: <pre<code never appears in generated HTML.
+            opens_code = bool(re.search(r'<pre>', line))
             closes_code = bool(re.search(r'</pre>', line))
         else:
             opens_code = bool(re.match(r'^```(\w*)\s*$', line))
@@ -82,6 +85,7 @@ def split_message(text: str, is_html: bool = False) -> List[str]:
                 code_block_tag = '```' + (m.group(1) if m else '')
         elif closes_code:
             in_code_block = False
+            code_block_tag = ""  # reset so a later block can't inherit the wrong language tag
 
     # Flush remaining
     if current_chunk:

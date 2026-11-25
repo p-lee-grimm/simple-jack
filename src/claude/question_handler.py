@@ -47,6 +47,16 @@ class QuestionManager:
     def get_request(self, request_id: str) -> Optional[QuestionRequest]:
         return self._pending.get(request_id)
 
+    def _cleanup_awaiting_text(self, request_id: str) -> None:
+        """Remove any _awaiting_text entries pointing at this request_id.
+
+        Called when a request completes or is cancelled, so that stale entries
+        don't cause the next user text message to be silently consumed.
+        """
+        stale = [cid for cid, val in self._awaiting_text.items() if val[0] == request_id]
+        for cid in stale:
+            del self._awaiting_text[cid]
+
     def set_answer(self, request_id: str, question_idx: int, answer: str) -> bool:
         """Set answer for a single question. Returns True if all questions answered."""
         request = self._pending.get(request_id)
@@ -56,6 +66,7 @@ class QuestionManager:
         if request.all_answered() and not request.response_future.done():
             request.response_future.set_result(request.answers)
             self._pending.pop(request_id, None)
+            self._cleanup_awaiting_text(request_id)
             return True
         return False
 
@@ -101,6 +112,7 @@ class QuestionManager:
         req = self._pending.pop(request_id, None)
         if req and req.response_future and not req.response_future.done():
             req.response_future.set_result(None)
+        self._cleanup_awaiting_text(request_id)
 
     def cancel_all(self):
         for req in self._pending.values():
