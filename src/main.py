@@ -29,6 +29,7 @@ from src.bot.handlers import (
     model_command,
     effort_command,
     otp_command,
+    otp_new_callback,
     connect_command,
     monitor_here_command,
     usage_command,
@@ -146,6 +147,7 @@ def main():
     # /otp от незнакомца — заявка на доступ в чат мониторинга
     application.add_handler(CommandHandler("otp", access.unknown_otp, filters=private & ~allowed_user_filter))
     application.add_handler(CallbackQueryHandler(access.decision, pattern="^acc_"))
+    application.add_handler(CallbackQueryHandler(otp_new_callback, pattern="^otp_new$"))
 
     # Register callback query handlers (for inline buttons)
     application.add_handler(

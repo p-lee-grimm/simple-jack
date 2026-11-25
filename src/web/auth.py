@@ -48,6 +48,12 @@ class _Code:
     username: str
     expires: float
     fails: int = 0
+    serial: int = 0
+
+
+# Чем кончился код — для отсчёта на кнопке в боте: serial -> used | replaced | burned
+_ended: Dict[int, str] = {}
+_serial = 0
 
 
 @dataclass
@@ -63,7 +69,9 @@ _ip_fails: Dict[str, List[float]] = {}
 def _prune() -> None:
     now = time.time()
     for k in [k for k, c in _codes.items() if c.expires < now or c.fails >= MAX_FAILS_PER_CODE]:
-        del _codes[k]
+        c = _codes.pop(k)
+        if c.fails >= MAX_FAILS_PER_CODE:
+            _ended[c.serial] = "burned"
     for ip in list(_ip_fails):
         _ip_fails[ip] = [t for t in _ip_fails[ip] if t > now - IP_FAIL_WINDOW]
         if not _ip_fails[ip]:
@@ -73,15 +81,33 @@ def _prune() -> None:
 def issue_code(user_id: int, username: str) -> str:
     """New code for the user (their previous one, if any, stops working)."""
     _prune()
+    global _serial
     for k in [k for k, c in _codes.items() if c.user_id == user_id]:
-        del _codes[k]
+        _ended[_codes.pop(k).serial] = "replaced"
     while True:
         key = tuple(secrets.randbelow(len(EMOJI)) for _ in range(CODE_LEN))
         if key not in _codes:
             break
-    _codes[key] = _Code(user_id, username, time.time() + CODE_TTL)
+    _serial += 1
+    _codes[key] = _Code(user_id, username, time.time() + CODE_TTL, serial=_serial)
     logger.info(f"Issued web login code for user {user_id}")
     return " ".join(EMOJI[i] for i in key)
+
+
+def last_serial() -> int:
+    """Номер последнего выданного кода (сразу после issue_code — его номер)."""
+    return _serial
+
+
+def code_state(serial: int) -> str:
+    """active | used | replaced | burned | expired."""
+    now = time.time()
+    for c in _codes.values():
+        if c.serial == serial:
+            if c.fails >= MAX_FAILS_PER_CODE:
+                return "burned"
+            return "active" if c.expires > now else "expired"
+    return _ended.get(serial, "expired")
 
 
 class TooManyAttempts(Exception):
@@ -94,6 +120,8 @@ def redeem_code(indices: List[int], ip: str) -> Optional[WebUser]:
         raise TooManyAttempts()
     key = tuple(indices)
     code = _codes.pop(key, None) if len(key) == CODE_LEN else None
+    if code is not None:
+        _ended[code.serial] = "used"
     if code is None:
         _ip_fails.setdefault(ip, []).append(time.time())
         for c in _codes.values():

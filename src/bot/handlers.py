@@ -1395,18 +1395,81 @@ async def _offer_login(message: Message, reason: Optional[str] = None):
 
 
 async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /otp: одноразовый код для входа в веб-интерфейс."""
-    user = update.effective_user
-    code = web_auth.issue_code(user.id, get_profile(user.username, user.id).username)
-    minutes = web_auth.CODE_TTL // 60
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть сайт", url=settings.web_public_url)]])
-    await update.message.reply_text(
-        f"🔐 Код для входа в веб-интерфейс:\n\n<b>{code}</b>\n\n"
-        f"Нажми эти эмодзи по порядку на странице входа. Код одноразовый и живёт {minutes} минут; "
-        "новый /otp отменяет прежний. Никому его не пересылай.",
-        parse_mode="HTML",
-        reply_markup=keyboard,
-    )
+    """Handle /otp: одноразовый код для входа в веб-интерфейс, с отсчётом на кнопке."""
+    msg = await update.message.reply_text("🔐 …")
+    await _issue_otp(update.effective_user, msg)
+
+
+_OTP_FINAL = {
+    "used": "✅ Код использован — вход выполнен.",
+    "replaced": "↪️ Код заменён новым.",
+    "burned": "🚫 Код сгорел: слишком много неверных попыток.",
+    "expired": "⌛ Код истёк.",
+}
+
+
+def _otp_keyboard(left: Optional[int] = None) -> InlineKeyboardMarkup:
+    site = "Открыть сайт" if left is None else f"Открыть сайт · {left // 60}:{left % 60:02d}"
+    row = [InlineKeyboardButton(site, url=settings.web_public_url)]
+    if left is None:
+        row.append(InlineKeyboardButton("🔄 Выдать новый пароль", callback_data="otp_new"))
+    return InlineKeyboardMarkup([row])
+
+
+async def _issue_otp(user, msg: Message) -> None:
+    """Выдать код в это сообщение и вести на нём отсчёт, пока код жив."""
+    profile = get_profile(user.username, user.id)
+    code = web_auth.issue_code(user.id, profile.username)
+    serial = web_auth.last_serial()
+    expires = time.time() + web_auth.CODE_TTL
+    text = (f"🔐 Код для входа в веб-интерфейс:\n\n<b>{code}</b>\n\n"
+            "Нажми эти эмодзи по порядку на странице входа. Код одноразовый; "
+            "новый /otp отменяет прежний. Никому его не пересылай.")
+    await msg.edit_text(text, parse_mode="HTML", reply_markup=_otp_keyboard(_otp_step(web_auth.CODE_TTL)))
+    asyncio.create_task(_otp_countdown(msg, code, serial, expires))
+
+
+def _otp_step(left: int) -> int:
+    """Остаток вверх до кратного 15 с: не показывать 0:00, пока код ещё жив."""
+    return -(-left // 15) * 15
+
+
+async def _otp_countdown(msg: Message, code: str, serial: int, expires: float) -> None:
+    """Каждые 15 с — остаток на кнопке; кончился код — зачеркнуть и предложить новый.
+
+    Шаг 15 с: чаще править одно сообщение Telegram не любит (лимиты на edit).
+    """
+    shown = _otp_step(web_auth.CODE_TTL)
+    try:
+        while True:
+            await asyncio.sleep(2)
+            state = web_auth.code_state(serial)
+            left = max(0, int(expires - time.time()))
+            if state != "active" or left <= 0:
+                break
+            step = _otp_step(left)
+            if step != shown:
+                shown = step
+                try:
+                    await msg.edit_reply_markup(reply_markup=_otp_keyboard(step))
+                except BadRequest:
+                    pass
+        final = _OTP_FINAL.get(state if state != "active" else "expired")
+        await msg.edit_text(f"🔐 Код для входа в веб-интерфейс:\n\n<s>{code}</s>\n\n{final}",
+                            parse_mode="HTML",
+                            reply_markup=None if state == "used" else _otp_keyboard())
+    except Exception as e:
+        logger.warning(f"OTP countdown failed: {e}")
+
+
+async def otp_new_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопка «Выдать новый пароль» под истёкшим кодом."""
+    query = update.callback_query
+    if not is_allowed(query.from_user.username, query.from_user.id):
+        await query.answer("⛔ Доступ запрещён.")
+        return
+    await query.answer()
+    await _issue_otp(query.from_user, query.message)
 
 
 async def usage_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
