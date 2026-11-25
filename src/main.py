@@ -189,6 +189,10 @@ def main():
         )
     )
 
+    # Незнакомец написал что угодно в личку (мама не знает про /otp и у неё нет ника) —
+    # тоже заявка на доступ. Последним: свои сюда не попадают.
+    application.add_handler(MessageHandler(private & ~allowed_user_filter, access.unknown_otp))
+
     logger.info("Bot initialized, starting polling...")
 
     # Run the bot

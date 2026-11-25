@@ -123,7 +123,7 @@ async function boot() {
   $('boot').hidden = true;
   $('login').hidden = true;
   $('app').hidden = false;
-  $('who').textContent = '@' + st.me.username;
+  $('who').textContent = st.me.username;
   $('open-usage').hidden = !st.me.is_owner;
   fillSelect($('model'), st.me.models, st.me.model, 'модель: по умолч.');
   fillSelect($('effort'), st.me.efforts, st.me.effort, 'effort: по умолч.');

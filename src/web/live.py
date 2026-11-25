@@ -308,7 +308,7 @@ class Conversation:
                 msg = "Процесс Claude убит — похоже, на сервере кончилась память"
             if msg:
                 self._emit({"type": "error", "text": msg})
-                await monitor.notify(f"⚠️ Веб: процесс Claude у @{self.profile.username} упал посреди ответа "
+                await monitor.notify(f"⚠️ Веб: процесс Claude у {self.profile.display} упал посреди ответа "
                                      f"(код {code}).\n{msg[-400:]}", key=f"web-exit:{code}", cooldown=900)
             self._emit({"type": "turn_end", "stopped": self._interrupting})
         self._interrupting = False
@@ -465,7 +465,7 @@ class Conversation:
         if ev.get("is_error") and not stopped:
             text = "; ".join(ev.get("errors") or []) or (ev.get("result") or "").strip() or ev.get("subtype", "ошибка")
             if is_auth_error(text):
-                await monitor.notify(f"🔐 Claude CLI разлогинился (веб, @{self.profile.username}): {text[:200]}\n"
+                await monitor.notify(f"🔐 Claude CLI разлогинился (веб, {self.profile.display}): {text[:200]}\n"
                                      "Войти заново — /login в личке с ботом.", key="auth", cooldown=3600)
                 text = ("У бота слетела авторизация в Claude. "
                         + ("Нажми /login в боте." if self.profile.is_owner else "Попроси владельца бота нажать /login."))

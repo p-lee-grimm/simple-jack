@@ -75,7 +75,7 @@ async def middleware(request: web.Request, handler):
             return _err("bad origin", 403)
     if path.startswith("/api/") and path not in ("/api/config", "/api/login"):
         user = auth.session_user(request.cookies.get(auth.COOKIE_NAME))
-        profile = get_profile(user.username) if user else None
+        profile = get_profile(user.username, user.user_id) if user else None
         if profile is None:  # гостя убрали из GUEST_USERS — вход тоже пропадает
             return _err("unauthorized", 401)
         request["user"] = user
@@ -113,7 +113,7 @@ async def login(request: web.Request):
         user = auth.redeem_code(code, _ip(request))
     except auth.TooManyAttempts:
         return _err("Слишком много неверных попыток. Подожди 15 минут.", 429)
-    if user is None or get_profile(user.username) is None:
+    if user is None or get_profile(user.username, user.user_id) is None:
         return _err("Код неверный или устарел. Запроси новый: /otp в боте.", 403)
     token = auth.create_session(user)
     resp = _json({"ok": True})
@@ -132,7 +132,7 @@ async def logout(request: web.Request):
 async def me(request: web.Request):
     user, profile = request["user"], request["profile"]
     prefs = session_manager.load_prefs(user.user_id)
-    return _json({"username": user.username, "is_owner": profile.is_owner,
+    return _json({"username": profile.display, "is_owner": profile.is_owner,
                   "workspace": str(profile.workspace_dir),
                   "model": prefs.get("model"), "effort": prefs.get("effort"),
                   "models": MODEL_ALIASES, "efforts": EFFORT_LEVELS})

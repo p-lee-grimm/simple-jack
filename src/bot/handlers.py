@@ -136,7 +136,7 @@ def create_streaming_callback(status_message: Message, stop_event: asyncio.Event
 async def stop_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle stop button press."""
     query = update.callback_query
-    if not is_allowed(query.from_user.username):
+    if not is_allowed(query.from_user.username, query.from_user.id):
         await query.answer("⛔ Доступ запрещён.")
         return
     await query.answer()
@@ -170,7 +170,7 @@ async def stop_button_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 async def permission_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle permission approve/deny button press."""
     query = update.callback_query
-    if not is_allowed(query.from_user.username):
+    if not is_allowed(query.from_user.username, query.from_user.id):
         await query.answer("⛔ Доступ запрещён.")
         return
     await query.answer()
@@ -222,7 +222,7 @@ async def permission_button_callback(update: Update, context: ContextTypes.DEFAU
 async def question_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle question answer button press (single-select, multi-select toggle, done, other)."""
     query = update.callback_query
-    if not is_allowed(query.from_user.username):
+    if not is_allowed(query.from_user.username, query.from_user.id):
         await query.answer("⛔ Доступ запрещён.")
         return
     data = query.data  # format: q_{request_id}_{question_idx}_{action}
@@ -758,7 +758,7 @@ def _files_from_actions(tool_actions) -> List:
 
 def _sendable(update: Update, files) -> List:
     """A guest only gets files that really are inside their folder (symlinks resolved)."""
-    profile = get_profile(update.effective_user.username)
+    profile = get_profile(update.effective_user.username, update.effective_user.id)
     if profile is None:
         return []
     if profile.is_owner:
@@ -820,7 +820,7 @@ def _parse_file_callback(data: str, prefix: str):
 async def file_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle a file button press — send that single file into the chat."""
     query = update.callback_query
-    if not is_allowed(query.from_user.username):
+    if not is_allowed(query.from_user.username, query.from_user.id):
         await query.answer("⛔ Доступ запрещён.")
         return
 
@@ -833,7 +833,7 @@ async def file_button_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     await query.answer()
     file_path = entry.files[index]
-    profile = get_profile(query.from_user.username)
+    profile = get_profile(query.from_user.username, query.from_user.id)
 
     try:
         if not file_path.is_file():
@@ -860,7 +860,7 @@ async def file_button_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 async def file_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle pagination arrows under a file list."""
     query = update.callback_query
-    if not is_allowed(query.from_user.username):
+    if not is_allowed(query.from_user.username, query.from_user.id):
         await query.answer("⛔ Доступ запрещён.")
         return
 
@@ -987,7 +987,7 @@ async def effort_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def pref_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /model and /effort buttons: pref_<key>_<value>."""
     query = update.callback_query
-    if not is_allowed(query.from_user.username):
+    if not is_allowed(query.from_user.username, query.from_user.id):
         await query.answer("⛔ Доступ запрещён.")
         return
     _, key, value = query.data.split("_", 2)
@@ -1206,7 +1206,7 @@ async def _handle_claude_request(
 ):
     """Занять диалог (его может держать веб), показать сводку из веба и выполнить запрос."""
     from src.ops import usage
-    stop_text = usage.guard(get_profile(update.effective_user.username))
+    stop_text = usage.guard(get_profile(update.effective_user.username, update.effective_user.id))
     if stop_text:
         try:
             await status_message.delete()
@@ -1254,7 +1254,7 @@ async def _handle_claude_request_locked(
     question_request_ids = set()
 
     pre_approved = session.approved_tools | session_manager.load_always_approved(user_id)
-    profile = get_profile(update.effective_user.username)
+    profile = get_profile(update.effective_user.username, update.effective_user.id)
     prefs = session_manager.load_prefs(user_id)
 
     streaming_callback = create_streaming_callback(status_message, stop_event)
@@ -1299,7 +1299,7 @@ async def _handle_claude_request_locked(
 
         if is_auth_error(response.error):
             from src.ops import monitor
-            await monitor.notify(f"🔐 Claude CLI разлогинился (@{update.effective_user.username}): "
+            await monitor.notify(f"🔐 Claude CLI разлогинился ({update.effective_user.full_name}): "
                                  f"{(response.error or '')[:200]}\nВойти заново — /login в личке с ботом.",
                                  key="auth", cooldown=3600)
             if profile.is_owner:
@@ -1396,7 +1396,7 @@ async def _offer_login(message: Message, reason: Optional[str] = None):
 async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /otp: одноразовый код для входа в веб-интерфейс."""
     user = update.effective_user
-    code = web_auth.issue_code(user.id, user.username)
+    code = web_auth.issue_code(user.id, get_profile(user.username, user.id).username)
     minutes = web_auth.CODE_TTL // 60
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть сайт", url=settings.web_public_url)]])
     await update.message.reply_text(
@@ -1420,7 +1420,7 @@ async def usage_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("• загрузка окон появится после первого ответа")
     lines.append("\n<b>За 7 дней</b> (токены · ответов · по ценам API):")
     for u, t in sorted(rep["totals"].items(), key=lambda x: -x[1]["cost"]):
-        lines.append(f"• @{html_escape(u)}: {t['tokens'] / 1000:.0f} тыс · {t['turns']} · ${t['cost']:.2f}")
+        lines.append(f"• {html_escape(rep['labels'].get(u, u))}: {t['tokens'] / 1000:.0f} тыс · {t['turns']} · ${t['cost']:.2f}")
     if not rep["totals"]:
         lines.append("• пока пусто")
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("График в вебе", url=settings.web_public_url)]])
@@ -1551,7 +1551,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             workspace_path = copy_to_workspace(
-                file_path, user_id, get_profile(update.effective_user.username)
+                file_path, user_id, get_profile(update.effective_user.username, update.effective_user.id)
             )
             if not workspace_path:
                 await update.message.reply_text("❌ Не удалось скопировать изображение в рабочую директорию")
@@ -1610,7 +1610,7 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             workspace_path = copy_to_workspace(
-                file_path, user_id, get_profile(update.effective_user.username)
+                file_path, user_id, get_profile(update.effective_user.username, update.effective_user.id)
             )
             if not workspace_path:
                 await update.message.reply_text("❌ Не удалось скопировать документ в рабочую директорию")

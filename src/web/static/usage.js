@@ -93,7 +93,7 @@
       users.forEach((u, i) => {
         const it = el('span', 'u-legend-item');
         const sw = el('span', 'u-swatch'); sw.style.background = `var(--series-${(i % 5) + 1})`;
-        it.append(sw, document.createTextNode('@' + u));
+        it.append(sw, document.createTextNode((data.labels[u] || u)));
         lg.appendChild(it);
       });
       body.appendChild(lg);
@@ -158,7 +158,7 @@
           if (!c.turns) return;
           const row = el('div', 'u-tip-row');
           const sw = el('span', 'u-swatch'); sw.style.background = `var(--series-${(ui % 5) + 1})`;
-          row.append(sw, el('span', null, '@' + u), el('b', null,
+          row.append(sw, el('span', null, (data.labels[u] || u)), el('b', null,
             metric === 'tokens' ? fmtTokens(c.tokens) : fmtUsd(c.cost)), el('span', 'muted', `${c.turns} отв.`));
           tip.appendChild(row);
         });
@@ -189,7 +189,7 @@
       const tr = el('tr');
       const who = el('td');
       const sw = el('span', 'u-swatch'); sw.style.background = `var(--series-${(i % 5) + 1})`;
-      who.append(sw, document.createTextNode(' @' + u));
+      who.append(sw, document.createTextNode(' ' + (data.labels[u] || u)));
       tr.append(who, el('td', null, x.turns), el('td', null, fmtTokens(x.tokens)), el('td', null, fmtTokens(x.cache_r)), el('td', null, fmtUsd(x.cost)));
       tb.appendChild(tr);
       for (const k in all) all[k] += x[k];

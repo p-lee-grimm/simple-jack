@@ -8,7 +8,7 @@ class AllowedUserFilter(filters.MessageFilter):
     """Owner and configured guests."""
 
     def filter(self, message):
-        return bool(message.from_user) and is_allowed(message.from_user.username)
+        return bool(message.from_user) and is_allowed(message.from_user.username, message.from_user.id)
 
 
 class OwnerFilter(filters.MessageFilter):

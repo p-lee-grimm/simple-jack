@@ -23,9 +23,17 @@ from config.settings import settings
 
 @dataclass(frozen=True)
 class UserProfile:
+    # Ключ пользователя: Telegram-ник, а у кого ника нет — "id:<числовой id>"
     username: str
     workspace_dir: Path
     run_as: Optional[str] = None  # unix user for guests; None = the bot's own user
+    label: Optional[str] = None   # как показывать человека (имя), если ника нет
+
+    @property
+    def display(self) -> str:
+        if self.username.startswith("id:"):
+            return self.label or self.username
+        return "@" + self.username
 
     @property
     def is_owner(self) -> bool:
@@ -62,6 +70,9 @@ _GUESTS = _parse_guests(settings.guest_users)
 # Гости, одобренные кнопкой в чате мониторинга (src/ops/access.py), — в
 # data/guests.json, чтобы не трогать .env и не перезапускать бота.
 _GUESTS_FILE = Path(settings.data_dir) / "guests.json"
+# Гости из guests.json по числовому id Telegram: у кого нет ника, только так;
+# у кого есть — тоже, чтобы смена или удаление ника не закрыли доступ
+_BY_ID: Dict[int, UserProfile] = {}
 
 
 def _load_dynamic_guests() -> None:
@@ -71,10 +82,14 @@ def _load_dynamic_guests() -> None:
     except FileNotFoundError:
         return
     for username, g in data.items():
-        _GUESTS.setdefault(username, UserProfile(username, Path(g["workspace"]), run_as=g["unix_user"]))
+        profile = _GUESTS.setdefault(username, UserProfile(username, Path(g["workspace"]), run_as=g["unix_user"],
+                                                           label=g.get("name")))
+        if g.get("user_id"):
+            _BY_ID[int(g["user_id"])] = profile
 
 
-def add_guest(username: str, unix_user: str, workspace: Path, user_id: int) -> UserProfile:
+def add_guest(username: str, unix_user: str, workspace: Path, user_id: int,
+              name: Optional[str] = None) -> UserProfile:
     import json
     import time
     try:
@@ -82,9 +97,10 @@ def add_guest(username: str, unix_user: str, workspace: Path, user_id: int) -> U
     except FileNotFoundError:
         data = {}
     data[username] = {"unix_user": unix_user, "workspace": str(workspace), "user_id": user_id,
-                      "added": time.strftime("%Y-%m-%d %H:%M:%S")}
+                      "name": name, "added": time.strftime("%Y-%m-%d %H:%M:%S")}
     _GUESTS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    profile = _GUESTS[username] = UserProfile(username, workspace, run_as=unix_user)
+    profile = _GUESTS[username] = UserProfile(username, workspace, run_as=unix_user, label=name)
+    _BY_ID[user_id] = profile
     return profile
 
 
@@ -95,16 +111,24 @@ def guest_unix_users() -> set:
 _load_dynamic_guests()
 
 
-def get_profile(username: Optional[str]) -> Optional[UserProfile]:
-    if not username:
-        return None
-    if username == _OWNER.username:
+def get_profile(username: Optional[str], user_id: Optional[int] = None) -> Optional[UserProfile]:
+    """По нику, а без ника (или для гостей из guests.json) — по числовому id."""
+    if username and username == _OWNER.username:
         return _OWNER
-    return _GUESTS.get(username)
+    if username and username in _GUESTS:
+        return _GUESTS[username]
+    if user_id is not None:
+        return _BY_ID.get(int(user_id)) or _GUESTS.get(f"id:{user_id}")
+    return None
 
 
-def is_allowed(username: Optional[str]) -> bool:
-    return get_profile(username) is not None
+def profile_of(user) -> Optional[UserProfile]:
+    """Профиль по telegram.User (или чему угодно с .username и .id)."""
+    return get_profile(getattr(user, "username", None), getattr(user, "id", None)) if user else None
+
+
+def is_allowed(username: Optional[str], user_id: Optional[int] = None) -> bool:
+    return get_profile(username, user_id) is not None
 
 
 def is_owner(username: Optional[str]) -> bool:

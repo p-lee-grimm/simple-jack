@@ -170,5 +170,10 @@ def report(days: int = 30) -> Dict[str, Any]:
         t["cost"] += r["cost"]
         t["turns"] += 1
         models[r["model"]] = models.get(r["model"], 0) + r["cost"]
-    return {"days": dates, "users": users, "daily": daily, "totals": totals, "models": models,
+    from src.bot.users import get_profile
+    labels = {}
+    for u in users:
+        p = get_profile(None, int(u[3:])) if u.startswith("id:") else get_profile(u)
+        labels[u] = p.display if p else (u if u.startswith("id:") else "@" + u)
+    return {"days": dates, "users": users, "labels": labels, "daily": daily, "totals": totals, "models": models,
             "windows": windows(), "stop_at": STOP_AT}
