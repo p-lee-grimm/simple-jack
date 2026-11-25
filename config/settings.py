@@ -45,6 +45,9 @@ class Settings(BaseSettings):
 
     # Google OAuth-клиент для подключения Drive/Docs/Sheets (src/connect);
     # пусто — Google в «Подключениях» не показывается
+    # Groq: распознавание голосовых (src/media/transcribe.py); пусто — голосовые не принимаем
+    groq_api_key: str = ""
+
     google_client_id: str = ""
     google_client_secret: str = ""
 

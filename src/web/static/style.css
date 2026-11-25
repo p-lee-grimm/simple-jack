@@ -428,3 +428,9 @@ code { font-family: var(--mono); font-size: .88em; background: var(--code-bg); p
 .search-snippet mark { background: color-mix(in srgb, var(--accent) 30%, transparent); color: inherit; border-radius: 3px; }
 .msg.found { animation: found 2.5s ease; }
 @keyframes found { 0%, 60% { background: color-mix(in srgb, var(--accent) 14%, transparent); } 100% { background: transparent; } }
+
+/* ---------- микрофон ---------- */
+.mic.recording {
+  width: auto; padding: 0 10px; color: #fff; background: var(--danger); font-size: 13px;
+  font-variant-numeric: tabular-nums; border-radius: 18px; animation: pulse 1.2s ease-in-out infinite;
+}

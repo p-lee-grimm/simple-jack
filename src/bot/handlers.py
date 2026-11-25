@@ -888,6 +888,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• Текстовые сообщения\n"
         "• Изображения\n"
         "• Документы\n"
+        "• Голосовые и кружки — расшифрую и отвечу\n"
         "• Сохранение контекста диалога\n\n"
         "Команды:\n"
         "/start - показать это сообщение\n"
@@ -909,7 +910,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_message = (
         "📖 <b>Справка по использованию бота</b>\n\n"
         "<b>Возможности:</b>\n"
-        "🔹 Текстовые сообщения, изображения, документы\n"
+        "🔹 Текстовые сообщения, изображения, документы, голосовые\n"
         "🔹 Контекст диалога сохраняется в сессии\n"
         "🔹 Созданные Claude файлы отправляются вам\n"
         "🔹 Запросы разрешений и вопросы от Claude — через кнопки\n"
@@ -1630,6 +1631,66 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Error handling document: {e}", exc_info=True)
             try:
                 await _reply_with_retry(update.message, "❌ Произошла ошибка при обработке документа.")
+            except Exception:
+                pass
+        finally:
+            active_stop_events.pop((status_message.chat_id, status_message.message_id), None)
+
+
+async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Голосовое, кружок или аудиофайл: расшифровать (Groq Whisper) и передать Claude."""
+    from src.media import transcribe
+    msg = update.message
+    user_id = update.effective_user.id
+    media = msg.voice or msg.video_note or msg.audio
+    if not transcribe.available():
+        await msg.reply_text("🎤 Голосовые пока не принимаю — напишите, пожалуйста, текстом.")
+        return
+    user_lock = _get_user_lock(user_id)
+    if user_lock.locked():
+        await msg.reply_text("⏳ Предыдущий запрос ещё выполняется, подождите...")
+        return
+
+    async with user_lock:
+        await msg.chat.send_action("typing")
+        status_message, stop_event = await _start_processing(update, "🎤 Расшифровываю…")
+        try:
+            if media.file_size and media.file_size > transcribe.MAX_BYTES:
+                await status_message.edit_text("❌ Запись слишком длинная (больше 25 МБ).")
+                return
+            file = await media.get_file()
+            data = bytes(await file.download_as_bytearray())
+            name = getattr(media, "file_name", None) or ("voice.ogg" if msg.voice else "audio.mp4")
+            try:
+                text = await transcribe.transcribe(data, name, update.effective_user.language_code, user_id)
+            except transcribe.TranscribeError as e:
+                from src.ops import monitor
+                await monitor.notify(f"🎤 Распознавание не сработало: {e}", key="stt", cooldown=1800)
+                await status_message.edit_text(f"❌ Не получилось расшифровать: {e}")
+                return
+            if not text:
+                await status_message.edit_text("🎤 Не расслышал слов — попробуйте ещё раз или напишите текстом.")
+                return
+            # показать, что понято: если ошибся — человек увидит сразу
+            shown = text if len(text) <= 3500 else text[:3500] + "…"
+            await msg.reply_text(f"🎤 «{shown}»")
+            if msg.audio:
+                claude_message = f"Расшифровка аудиофайла {name}:\n\n{text}"
+                if msg.caption:
+                    claude_message = f"{msg.caption}\n\n{claude_message}"
+            else:
+                claude_message = text
+            await status_message.edit_text("⏳ Обрабатываю запрос...", reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🛑 Прекратить", callback_data=f"stop_{status_message.message_id}")]]))
+            session = session_manager.get_session(user_id)
+            await _handle_claude_request(
+                update, status_message, stop_event,
+                claude_message, len(session.messages) > 0, user_id, session,
+            )
+        except Exception as e:
+            logger.error(f"Error handling voice: {e}", exc_info=True)
+            try:
+                await _reply_with_retry(msg, "❌ Произошла ошибка при обработке голосового.")
             except Exception:
                 pass
         finally:

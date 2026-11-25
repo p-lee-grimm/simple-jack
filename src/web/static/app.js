@@ -788,6 +788,59 @@ $('stop').addEventListener('click', async () => {
   try { await api(`api/conversations/${encodeURIComponent(st.id)}/stop`, { method: 'POST' }); } catch (e) { toast(e.message); }
 });
 
+// ---------- голос: запись → Groq Whisper → текст в поле ввода ----------
+
+const mic = { rec: null, chunks: [], started: 0, timer: 0 };
+if (navigator.mediaDevices && window.MediaRecorder) $('mic').hidden = false;
+
+$('mic').addEventListener('click', async () => {
+  const b = $('mic');
+  if (mic.rec) { mic.rec.stop(); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (_) {
+    toast('Нет доступа к микрофону — разреши его в настройках браузера');
+    return;
+  }
+  const type = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
+  mic.rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+  mic.chunks = [];
+  mic.rec.ondataavailable = (e) => { if (e.data.size) mic.chunks.push(e.data); };
+  mic.rec.onstop = async () => {
+    stream.getTracks().forEach((t) => t.stop());
+    clearInterval(mic.timer);
+    const blob = new Blob(mic.chunks, { type: mic.rec.mimeType || 'audio/webm' });
+    mic.rec = null;
+    b.classList.remove('recording');
+    b.textContent = '⏳';
+    b.disabled = true;
+    try {
+      const ext = (blob.type.split('/')[1] || 'webm').split(';')[0].replace('mp4', 'm4a');
+      const fd = new FormData();
+      fd.append('audio', blob, 'voice.' + ext);
+      const { text } = await api('api/transcribe', { method: 'POST', body: fd });
+      if (!text) toast('Не расслышал слов');
+      else {
+        input.value = (input.value.trim() ? input.value.trimEnd() + ' ' : '') + text;
+        autosize();
+        updateSend();
+        input.focus();
+      }
+    } catch (e) { toast(e.message); }
+    finally { b.textContent = '🎤'; b.disabled = false; b.title = 'Надиктовать'; }
+  };
+  mic.rec.start();
+  mic.started = Date.now();
+  b.classList.add('recording');
+  const tick = () => {
+    const s = Math.floor((Date.now() - mic.started) / 1000);
+    b.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    if (s >= 600) mic.rec && mic.rec.stop();  // 10 минут — хватит
+  };
+  tick();
+  mic.timer = setInterval(tick, 500);
+  b.title = 'Нажми, чтобы закончить';
+});
+
 // ---------- вложения ----------
 
 $('attach').addEventListener('click', () => $('file-input').click());

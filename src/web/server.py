@@ -364,6 +364,28 @@ async def upload(request: web.Request):
                   "rel": str(dest.relative_to(profile.workspace_dir))})
 
 
+async def transcribe_audio(request: web.Request):
+    from src.media import transcribe
+    if not transcribe.available():
+        return _err("Распознавание голоса не настроено", 501)
+    reader = await request.multipart()
+    field = await reader.next()
+    if field is None or field.name != "audio":
+        return _err("no audio", 400)
+    data = bytearray()
+    while chunk := await field.read_chunk(256 * 1024):
+        data += chunk
+        if len(data) > transcribe.MAX_BYTES:
+            return _err("Запись слишком длинная", 413)
+    lang = (request.headers.get("Accept-Language") or "").split(",")[0].strip() or None
+    try:
+        text = await transcribe.transcribe(bytes(data), field.filename or "voice.webm", lang,
+                                           request["user"].user_id)
+    except transcribe.TranscribeError as e:
+        return _err(str(e), 502)
+    return _json({"text": text})
+
+
 async def download(request: web.Request):
     profile = request["profile"]
     raw = request.query.get("path", "")
@@ -522,6 +544,7 @@ def build_app() -> web.Application:
     r.add_get("/api/file", download)
     r.add_get("/api/usage", usage_report)
     r.add_get("/api/search", search)
+    r.add_post("/api/transcribe", transcribe_audio)
     r.add_get("/sw.js", service_worker)
     r.add_get("/manifest.webmanifest", manifest)
     r.add_get("/api/push/key", push_key)

@@ -37,6 +37,7 @@ from src.bot.handlers import (
     text_message_handler,
     photo_handler,
     document_handler,
+    voice_handler,
     stop_button_callback,
     permission_button_callback,
     question_button_callback,
@@ -186,6 +187,13 @@ def main():
         MessageHandler(
             filters.Document.ALL & allowed,
             document_handler
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
+            (filters.VOICE | filters.VIDEO_NOTE | filters.AUDIO) & allowed,
+            voice_handler
         )
     )
 
