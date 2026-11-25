@@ -158,7 +158,9 @@ def _extract_text_from_events(events: list) -> str:
             result_text = event.get("result", "")
             if result_text and not text_parts:
                 text_parts.append(result_text)
-    return "".join(text_parts)
+    # отдельные текстовые блоки (между вызовами инструментов) — отдельными абзацами,
+    # иначе конец одной фразы прилипает к началу следующей: «…механизм.Остались…»
+    return "\n\n".join(p.strip() for p in text_parts if p.strip())
 
 
 def _extract_tool_actions(events: list, workspace_dir: Optional[Path] = None) -> List[ToolAction]:
@@ -338,7 +340,11 @@ async def _run_claude_process_inner(
                         message_obj = event.get("message", {})
                         for block in message_obj.get("content", []):
                             if block.get("type") == "text":
-                                accumulated_text += block["text"]
+                                piece = block["text"].strip()
+                                if not piece:
+                                    continue
+                                # каждый текстовый блок — новый абзац (см. _extract_text_from_events)
+                                accumulated_text += ("\n\n" if accumulated_text else "") + piece
 
                                 if on_output_update:
                                     current_time = time.time()

@@ -527,7 +527,11 @@ function renderMessage(m) {
       }
       bubble.appendChild(att);
     }
-    if (m.text) bubble.appendChild(h('div', 'user-text', m.text));
+    if (m.text) {
+      const ut = h('div', 'user-text');
+      ut.innerHTML = linkify(esc(m.text));
+      bubble.appendChild(ut);
+    }
     wrap.appendChild(bubble);
     const meta = h('div', 'msg-meta');
     if (m.source === 'telegram') meta.appendChild(h('span', null, '✈ из Telegram'));
@@ -1124,15 +1128,31 @@ function md(src) {
   return out.join('');
 }
 
+// Ссылки: http(s)://… где угодно (не только после пробела) и адреса нашего сайта без схемы.
+// Текст уже экранирован esc(): кавычки он не трогает, поэтому они в URL не входят.
+const URL_RE = /(https?:\/\/|\ba-maksimov\.me\/)[^\s<>"'«»“”]*[^\s<>"'«»“”.,;:!?)\]]/g;
+const anchor = (url, text) => `<a href="${url.startsWith('http') ? url : 'https://' + url}" target="_blank" rel="noopener noreferrer">${text || url}</a>`;
+
+// Для уже экранированного обычного текста (сообщения пользователя).
+function linkify(escaped) {
+  return escaped.replace(URL_RE, (u) => anchor(u));
+}
+
 function inline(s) {
-  const codes = [];
-  let t = esc(s).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
-  t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, txt, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${txt}</a>`);
-  t = t.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?'"])/g, (_, pre, url) => `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+  // код и ссылки прячем в заглушки, пока работает разметка: иначе «_» и «*» из адреса
+  // превращались в курсив прямо внутри href
+  const keep = [];
+  const stash = (html) => { keep.push(html); return `\u0000${keep.length - 1}\u0000`; };
+  let t = esc(s).replace(/`([^`\n]+)`/g, (_, c) => {
+    const m = c.match(/^(https?:\/\/|a-maksimov\.me\/)\S+$/);
+    return stash(m ? `<code>${anchor(c)}</code>` : `<code>${c}</code>`);
+  });
+  t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, txt, url) => stash(anchor(url, txt)));
+  t = t.replace(URL_RE, (u) => stash(anchor(u)));
   t = t.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
   t = t.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>').replace(/(^|[^_\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>');
   t = t.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-  return t.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[n]}</code>`);
+  return t.replace(/\u0000(\d+)\u0000/g, (_, n) => keep[n]);
 }
 
 $('thread').addEventListener('click', (e) => {

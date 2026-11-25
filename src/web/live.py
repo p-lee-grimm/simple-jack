@@ -381,6 +381,11 @@ class Conversation:
                     self._set_activity("Думает…")
                 elif bt == "text":
                     self._set_activity("Пишет ответ…")
+                    # новый текстовый блок после другого (без инструмента между ними) —
+                    # тот же блок в ленте, но с новым абзацем, а не встык
+                    if self.blocks and self.blocks[-1]["type"] == "text" and self.blocks[-1]["text"].strip():
+                        self.blocks[-1]["text"] += "\n\n"
+                        self._emit({"type": "delta", "text": "\n\n"})
             elif et == "content_block_delta" and e.get("delta", {}).get("type") == "text_delta":
                 text = e["delta"].get("text", "")
                 if text:
