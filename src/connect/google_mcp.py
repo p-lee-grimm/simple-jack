@@ -107,11 +107,12 @@ TOOLS: List[Dict[str, Any]] = [
 
 
 def tools_list() -> List[Dict[str, Any]]:
+    from src.connect import google_more
     return [{
         "name": t["name"], "description": t["description"],
         "inputSchema": {"type": "object", "properties": t["props"], "required": t["required"]},
         "annotations": {"readOnlyHint": t["read"], "destructiveHint": False, "openWorldHint": True},
-    } for t in TOOLS]
+    } for t in TOOLS + google_more.TOOLS]
 
 
 class Api:
@@ -290,10 +291,14 @@ async def call(api: Api, name: str, a: Dict[str, Any]) -> str:
         await _move(api, a["file_id"], a.get("move_to_folder_id"))
         return "Готово."
 
+    if name.startswith(("calendar_", "gmail_")):
+        from src.connect import google_more
+        return await google_more.call(api, name, a, _clip)
     raise ApiError(f"Нет такого инструмента: {name}")
 
 
-async def handle_rpc(http: aiohttp.ClientSession, token: str, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+async def handle_rpc(http: aiohttp.ClientSession, token: str, msg: Dict[str, Any],
+                     granted: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Один JSON-RPC запрос MCP → ответ (None для уведомлений). TokenRejected пробрасывается."""
     mid, method = msg.get("id"), msg.get("method")
     if mid is None:
@@ -302,14 +307,22 @@ async def handle_rpc(http: aiohttp.ClientSession, token: str, msg: Dict[str, Any
         result = {"protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2025-06-18"),
                   "capabilities": {"tools": {}},
                   "serverInfo": {"name": "simplejack-google", "version": "1.0"},
-                  "instructions": "Google Диск, Документы и Таблицы пользователя. Сначала найди файл "
-                                  "(drive_search), потом читай/правь по id. Удалять и расшаривать нельзя."}
+                  "instructions": "Google пользователя: Диск, Документы, Таблицы, Календарь, Gmail. Файлы — сначала "
+                                  "drive_search, потом по id. Удалять и расшаривать файлы нельзя; письма — "
+                                  "только черновики, отправляет сам пользователь."}
     elif method == "tools/list":
         result = {"tools": tools_list()}
     elif method == "tools/call":
         p = msg.get("params") or {}
+        tool = p.get("name", "")
+        from src.connect import google_more
+        need = google_more.SCOPE_NEED.get(tool.split("_", 1)[0])
+        if need and granted is not None and need not in granted.split():
+            return {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text":
+                    "Google подключён без доступа к Календарю и Почте. Попроси пользователя переподключить "
+                    "Google на странице «Подключения» и разрешить новые доступы."}]}}
         try:
-            text = await call(Api(http, token), p.get("name", ""), p.get("arguments") or {})
+            text = await call(Api(http, token), tool, p.get("arguments") or {})
             result = {"content": [{"type": "text", "text": text}]}
         except TokenRejected:
             raise

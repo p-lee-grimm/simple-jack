@@ -53,15 +53,19 @@ PROVIDERS: Dict[str, Provider] = {
 
 if settings.google_client_id:
     PROVIDERS["google"] = Provider(
-        "google", "Google Drive, Docs и Sheets", None,
-        "Файлы на Google Диске, документы и таблицы: искать, читать, создавать и править.",
+        "google", "Google", None,
+        "Диск, Документы, Таблицы, Календарь и Gmail: искать, читать, создавать и править; "
+        "письма — только черновики, отправка вручную.",
         auth={
             "authorize": "https://accounts.google.com/o/oauth2/v2/auth",
             "token": "https://oauth2.googleapis.com/token",
             "revoke": "https://oauth2.googleapis.com/revoke",
             # drive — весь Диск: иначе Claude не увидит уже существующие файлы;
             # Docs и Sheets API принимают тот же scope
-            "scope": "openid email https://www.googleapis.com/auth/drive",
+            "scope": ("openid email https://www.googleapis.com/auth/drive "
+                      "https://www.googleapis.com/auth/calendar "
+                      "https://www.googleapis.com/auth/gmail.readonly "
+                      "https://www.googleapis.com/auth/gmail.compose"),
             "client_id": settings.google_client_id,
             "client_secret": settings.google_client_secret,
             # offline + consent — чтобы точно выдали refresh token
@@ -125,6 +129,10 @@ def status(user_id: int) -> list:
             "key": key, "title": p.title, "description": p.description,
             "connected": bool(tok and tok.get("access_token")),
             "broken": bool(tok and tok.get("broken")),
+            # подключили до расширения доступов (например, до Календаря) — нужен повторный вход
+            # (до этой версии scope не сохраняли — такой токен тоже считаем старым)
+            "needs_upgrade": bool(tok and tok.get("access_token") and p.auth and not (
+                set(p.auth["scope"].split()) - {"openid", "email"} <= set((tok.get("scope") or "").split()))),
             "account": (tok or {}).get("account"),
             "since": (tok or {}).get("connected_at"),
         })
@@ -235,6 +243,8 @@ def _token_fields(data: Dict[str, Any], old: Optional[Dict[str, Any]] = None) ->
     if data.get("refresh_token"):
         tok["refresh_token"] = data["refresh_token"]
     tok["expires_at"] = time.time() + float(data["expires_in"]) if data.get("expires_in") else None
+    if data.get("scope"):
+        tok["scope"] = data["scope"]
     tok.pop("broken", None)
     return tok
 

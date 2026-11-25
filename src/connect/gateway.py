@@ -28,6 +28,7 @@ from aiohttp import web
 from config.settings import settings
 from src.bot.users import UserProfile
 from src.connect import google_mcp, oauth
+from src.ops import reminders
 from src.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
@@ -85,10 +86,8 @@ def _guest_dir(profile: UserProfile) -> Path:
 
 async def open_run(user_id: int, profile: UserProfile, confirm: Optional[Confirm]) -> Run:
     """Подготовить MCP для одного процесса CLI. Обязательно закрыть через run.close()."""
-    providers = list(oauth.connected(user_id))
+    providers = list(BUILTIN) + list(oauth.connected(user_id))
     run = Run(secrets.token_urlsafe(24), user_id, profile, confirm, providers)
-    if not providers:
-        return run
     cfg = {"mcpServers": {p: {
         "type": "http",
         "url": f"http://127.0.0.1:{settings.web_port}/mcp/{p}",
@@ -110,6 +109,19 @@ async def open_run(user_id: int, profile: UserProfile, confirm: Optional[Confirm
     run.config_path = path
     _runs[run.key] = run
     return run
+
+
+# Встроенные сервисы — есть у всех без подключения; подтверждений не спрашиваем:
+# трогают только данные самого пользователя в боте
+BUILTIN = {"reminders": "Напоминания"}
+
+
+def _title(provider: str) -> str:
+    return BUILTIN.get(provider) or oauth.PROVIDERS[provider].title
+
+
+def _is_local(provider: str) -> bool:
+    return provider in BUILTIN or oauth.PROVIDERS[provider].local
 
 
 def forget_tools(user_id: int, provider: str) -> None:
@@ -171,12 +183,12 @@ async def _check_call(run: Run, provider: str, msg: Dict[str, Any]) -> Optional[
     params = msg.get("params") or {}
     tool = params.get("name", "")
     args = params.get("arguments") or {}
-    if _readonly.get((run.user_id, provider), {}).get(tool) is True or tool in run.approved:
+    if provider in BUILTIN or _readonly.get((run.user_id, provider), {}).get(tool) is True or tool in run.approved:
         return None
     if run.confirm is None:
         return "Это действие меняет данные, а подтвердить его здесь некому — отказано."
     detail = json.dumps(args, ensure_ascii=False, indent=1)
-    item = {"provider": oauth.PROVIDERS[provider].title, "tool": f"{oauth.PROVIDERS[provider].title}: {tool}",
+    item = {"provider": _title(provider), "tool": f"{_title(provider)}: {tool}",
             "summary": _summary(args),
             "detail": detail if len(detail) <= DETAIL_MAX else detail[:DETAIL_MAX] + "\n…"}
     try:
@@ -199,7 +211,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
     run = _runs.get(request.headers.get("X-MCP-Run", ""))
     if run is None or provider not in run.providers:
         return web.Response(status=403)
-    title = oauth.PROVIDERS[provider].title
+    title = _title(provider)
 
     body = await request.read() if request.method == "POST" else b""
     msgs = _messages_from_body("application/json", body) if body else []
@@ -210,7 +222,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
             if denied:
                 return _tool_denied(m.get("id"), denied)
 
-    if oauth.PROVIDERS[provider].local:
+    if _is_local(provider):
         if request.method != "POST":
             return web.Response(status=405)  # SSE-поток от сервера нам не нужен
         return await _local(run, provider, msgs, first_id, batch=body.lstrip().startswith(b"["))
@@ -263,20 +275,22 @@ def _cache_tools(run: Run, provider: str, replies: List[Dict[str, Any]]) -> None
                 cache[t.get("name")] = bool((t.get("annotations") or {}).get("readOnlyHint"))
 
 
-# MCP-серверы, встроенные в шлюз: provider -> handle_rpc(http, token, msg)
-_LOCAL = {"google": google_mcp.handle_rpc}
+# MCP-серверы, встроенные в шлюз: provider -> handle_rpc(http, token, msg, run)
+_LOCAL = {"google": lambda http, token, msg, run: google_mcp.handle_rpc(
+              http, token, msg, (oauth.load_token(run.user_id, "google") or {}).get("scope")),
+          "reminders": reminders.handle_rpc}
 
 
 async def _local(run: Run, provider: str, msgs: List[Dict[str, Any]], first_id: Any, batch: bool) -> web.Response:
-    title = oauth.PROVIDERS[provider].title
+    title = _title(provider)
     handler = _LOCAL[provider]
     for attempt in (0, 1):
-        token = await oauth.access_token(run.user_id, provider, force=attempt == 1)
-        if not token:
+        token = None if provider in BUILTIN else await oauth.access_token(run.user_id, provider, force=attempt == 1)
+        if not token and provider not in BUILTIN:
             return _rpc_error(first_id, f"Подключение к {title} истекло или отозвано. Попроси пользователя "
                                         f"переподключить его: {settings.web_public_url}#connections")
         try:
-            replies = [r for m in msgs if (r := await handler(_session(), token, m)) is not None]
+            replies = [r for m in msgs if (r := await handler(_session(), token, m, run)) is not None]
             break
         except google_mcp.TokenRejected:
             if attempt == 1:

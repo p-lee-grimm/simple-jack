@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from config.settings import settings
 from src.bot.users import UserProfile, kill_all_processes
 from src.utils.logger import setup_logger
+from src.ops import usage
 
 # logger must be defined before any function that uses it at call-time
 logger = setup_logger(__name__)
@@ -30,6 +31,8 @@ AUTO_APPROVED_TOOLS: frozenset = SAFE_TOOLS | UI_ONLY_TOOLS
 # /model and /effort choices — aliases resolve to the latest model of each family
 MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# Гостям без выбранной /model — Sonnet: подписка общая, Opus выедает лимит быстрее
+GUEST_DEFAULT_MODEL = "sonnet"
 
 _GUEST_SYSTEM_PROMPT = (
     "Ты работаешь в личной папке пользователя: {workspace}. Все файлы создавай и "
@@ -58,6 +61,8 @@ def _base_cmd(profile: UserProfile, model: Optional[str], effort: Optional[str],
                 "--permission-prompt-tool", "stdio", "--include-partial-messages"]
     else:
         cmd += ["-p", "--output-format", "stream-json", "--verbose"]
+    if not model and not profile.is_owner:
+        model = GUEST_DEFAULT_MODEL
     if model:
         cmd += ["--model", model]
     if effort:
@@ -550,6 +555,7 @@ async def _execute_claude(
         events, accumulated_text, exit_code, error, was_stopped = await _run_claude_process(
             cmd, workspace_dir, on_output_update, stop_event, profile
         )
+        await usage.record_events(events, user_id, profile.username, "telegram", model)
 
         if was_stopped:
             return ClaudeResponse(
@@ -665,6 +671,7 @@ async def _execute_claude(
             events_new, text_new, exit_code, error, was_stopped = await _run_claude_process(
                 retry_cmd, workspace_dir, on_output_update, stop_event, profile
             )
+            await usage.record_events(events_new, user_id, profile.username, "telegram", model)
 
             # If retry produced meaningful text, combine with first-run text;
             # otherwise keep the first-run text (retry was just a file write confirmation)

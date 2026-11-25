@@ -900,7 +900,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/connect - подключить Notion и другие сервисы"
     )
     if is_owner(update.effective_user.username):
-        welcome_message += "\n/login - заново войти в Claude"
+        welcome_message += "\n/login - заново войти в Claude\n/usage - расход подписки"
     await update.message.reply_text(welcome_message)
 
 
@@ -925,7 +925,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/help — эта справка"
     )
     if is_owner(update.effective_user.username):
-        help_message += "\n/login — заново войти в Claude (если истекла авторизация)"
+        help_message += ("\n/login — заново войти в Claude (если истекла авторизация)"
+                         "\n/usage — расход подписки по людям"
+                         "\n/monitor_here — (в группе) слать сюда технические сообщения")
     await update.message.reply_text(help_message, parse_mode="HTML")
 
 
@@ -1203,6 +1205,15 @@ async def _handle_claude_request(
     empty_response_text: str = "✅ Claude выполнил команду без текстового ответа.",
 ):
     """Занять диалог (его может держать веб), показать сводку из веба и выполнить запрос."""
+    from src.ops import usage
+    stop_text = usage.guard(get_profile(update.effective_user.username))
+    if stop_text:
+        try:
+            await status_message.delete()
+        except Exception:
+            pass
+        await _reply_with_retry(update.message, stop_text)
+        return
     sid = session.session_id
     if not await busy.acquire_for_telegram(sid):
         try:
@@ -1287,6 +1298,10 @@ async def _handle_claude_request_locked(
             logger.debug(f"Could not delete status message: {e}")
 
         if is_auth_error(response.error):
+            from src.ops import monitor
+            await monitor.notify(f"🔐 Claude CLI разлогинился (@{update.effective_user.username}): "
+                                 f"{(response.error or '')[:200]}\nВойти заново — /login в личке с ботом.",
+                                 key="auth", cooldown=3600)
             if profile.is_owner:
                 await _offer_login(update.message, response.error)
             else:
@@ -1391,6 +1406,38 @@ async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
         reply_markup=keyboard,
     )
+
+
+async def usage_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /usage (владелец): загрузка окон лимита и расход за 7 дней по людям."""
+    from src.ops import usage
+    rep = usage.report(7)
+    lines = ["📊 <b>Подписка Claude</b>"]
+    for name, w in rep["windows"].items():
+        lines.append(f"• {usage.WINDOW_TITLES.get(name, name)}: <b>{w['utilization']:.0%}</b>, "
+                     f"сброс через {usage._fmt_left(w['resets_at'])}")
+    if not rep["windows"]:
+        lines.append("• загрузка окон появится после первого ответа")
+    lines.append("\n<b>За 7 дней</b> (токены · ответов · по ценам API):")
+    for u, t in sorted(rep["totals"].items(), key=lambda x: -x[1]["cost"]):
+        lines.append(f"• @{html_escape(u)}: {t['tokens'] / 1000:.0f} тыс · {t['turns']} · ${t['cost']:.2f}")
+    if not rep["totals"]:
+        lines.append("• пока пусто")
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("График в вебе", url=settings.web_public_url)]])
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=keyboard)
+
+
+async def monitor_here_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /monitor_here (владелец, в нужном чате): сюда идут технические сообщения."""
+    from src.ops import monitor
+    chat = update.effective_chat
+    if chat.type == "private":
+        await update.message.reply_text("Напиши эту команду в чате, куда слать мониторинг (в группе).")
+        return
+    monitor.set_chat(chat.id, chat.title or "")
+    await update.message.reply_text(
+        "✅ Сюда буду слать технические сообщения: падения сервисов и сайта, перезагрузки "
+        "сервера, слетевший вход Claude, лимиты подписки и заявки на доступ к боту.")
 
 
 async def connect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

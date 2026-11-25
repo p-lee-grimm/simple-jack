@@ -124,6 +124,7 @@ async function boot() {
   $('login').hidden = true;
   $('app').hidden = false;
   $('who').textContent = '@' + st.me.username;
+  $('open-usage').hidden = !st.me.is_owner;
   fillSelect($('model'), st.me.models, st.me.model, 'модель: по умолч.');
   fillSelect($('effort'), st.me.efforts, st.me.effort, 'effort: по умолч.');
   $('empty-hint').textContent = st.me.is_owner
@@ -131,7 +132,70 @@ async function boot() {
     : 'Те же диалоги, что в боте. Claude работает в твоей личной папке.';
   await refreshConvs();
   route();
+  setupPush();
 }
+
+// ---------- PWA и пуши ----------
+
+const pushOk = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+let swReg = null;
+
+async function setupPush() {
+  if (!('serviceWorker' in navigator)) return;
+  try { swReg = await navigator.serviceWorker.register('sw.js'); } catch (_) { return; }
+  navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.data.open) location.href = e.data.open; });
+  if (!pushOk) {
+    if (/iPhone|iPad/.test(navigator.userAgent)) { $('push-toggle').hidden = false; $('push-toggle').dataset.ios = '1'; }
+    return;
+  }
+  const sub = await swReg.pushManager.getSubscription();
+  setPushButton(!!sub && Notification.permission === 'granted');
+}
+
+function setPushButton(on) {
+  const b = $('push-toggle');
+  b.hidden = false;
+  b.textContent = on ? '🔕 Выключить уведомления' : '🔔 Включить уведомления';
+  b.dataset.on = on ? '1' : '';
+}
+
+function b64ToBytes(b64) {
+  const s = atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64.length % 4)) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
+$('push-toggle').addEventListener('click', async () => {
+  if ($('push-toggle').dataset.ios) { toast('На iPhone: «Поделиться» → «На экран Домой», открой оттуда и включи уведомления'); return; }
+  if (!swReg) return;
+  const b = $('push-toggle');
+  b.disabled = true;
+  try {
+    const existing = await swReg.pushManager.getSubscription();
+    if (b.dataset.on) {
+      if (existing) {
+        await api('api/push/subscribe', { method: 'POST', body: { unsubscribe: true, endpoint: existing.endpoint } });
+        await existing.unsubscribe();
+      }
+      setPushButton(false);
+      return;
+    }
+    if (await Notification.requestPermission() !== 'granted') {
+      toast('Уведомления запрещены в настройках браузера');
+      return;
+    }
+    const { key } = await api('api/push/key');
+    const sub = existing || await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
+    await api('api/push/subscribe', { method: 'POST', body: { subscription: sub.toJSON() } });
+    setPushButton(true);
+    toast('Готово: напишу, когда Claude ответит или что-то спросит');
+  } catch (e) {
+    toast(/iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone
+      ? 'На iPhone: «Поделиться» → «На экран Домой», и включи уведомления оттуда'
+      : 'Не получилось: ' + e.message);
+  } finally {
+    b.disabled = false;
+  }
+});
 
 function fillSelect(sel, values, current, defLabel) {
   sel.textContent = '';
@@ -172,6 +236,7 @@ function relTime(iso) {
 }
 
 function renderConvs() {
+  if ($('search').value.trim().length >= 2) return;  // показан поиск
   const list = $('conv-list');
   list.textContent = '';
   if (!st.convs.length) {
@@ -193,6 +258,45 @@ function renderConvs() {
 }
 
 setInterval(() => { if (!document.hidden && st.me) refreshConvs(); }, 15000);
+
+// ---------- поиск ----------
+
+let searchTimer = 0;
+$('search').addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(runSearch, 300);
+});
+$('search').addEventListener('keydown', (e) => { if (e.key === 'Escape') { $('search').value = ''; runSearch(); } });
+
+async function runSearch() {
+  const q = $('search').value.trim();
+  if (q.length < 2) { renderConvs(); return; }
+  let res;
+  try { res = await api('api/search?q=' + encodeURIComponent(q)); } catch (_) { return; }
+  if ($('search').value.trim() !== q) return;
+  const list = $('conv-list');
+  list.textContent = '';
+  if (!res.length) { list.appendChild(h('div', 'conv-empty muted', 'Ничего не нашлось')); return; }
+  for (const r of res) {
+    const a = h('a', 'conv search-hit');
+    a.href = '#' + r.id;
+    const top = h('div', 'search-top');
+    top.append(h('span', 'conv-title', r.title || 'Без названия'), h('span', 'conv-meta', relTime(r.updated)));
+    a.appendChild(top);
+    for (const hit of r.hits.slice(0, 2)) {
+      const sn = h('div', 'search-snippet');
+      sn.innerHTML = (hit.role === 'user' ? 'Ты: ' : '') + esc(hit.snippet).replace(
+        new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), (m) => `<mark>${m}</mark>`);
+      a.appendChild(sn);
+    }
+    a.addEventListener('click', () => {
+      st.jumpTo = r.hits.length ? r.hits[0].idx : null;
+      closeSidebar();
+      if (location.hash === '#' + r.id) openConv(r.id);
+    });
+    list.appendChild(a);
+  }
+}
 
 // ---------- маршрутизация ----------
 
@@ -280,7 +384,7 @@ function applySnapshot(s) {
   thread.textContent = '';
   resetLive();
   $('title').textContent = s.title || 'Диалог';
-  for (const m of s.messages) thread.appendChild(renderMessage(m));
+  s.messages.forEach((m, i) => { const el = renderMessage(m); el.dataset.idx = i; thread.appendChild(el); });
   st.live = s.blocks || [];
   if (st.live.length) ensureLiveEl();
   for (const p of s.pending) addPending(p);
@@ -289,6 +393,16 @@ function applySnapshot(s) {
   setState(s.state, s.activity, s.started);
   st.stick = true;
   scrollDown(true);
+  if (st.jumpTo != null) {
+    const el = thread.querySelector(`[data-idx="${st.jumpTo}"]`);
+    st.jumpTo = null;
+    if (el) {
+      st.stick = false;
+      el.scrollIntoView({ block: 'center' });
+      el.classList.add('found');
+      setTimeout(() => el.classList.remove('found'), 2500);
+    }
+  }
 }
 
 function handleEvent(ev) {
@@ -518,9 +632,6 @@ function addPending(item) {
   if (typing) $('thread').insertBefore(card, typing); else $('thread').appendChild(card);
   st.stick = true;
   scrollDown();
-  if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
-    new Notification('Claude ждёт ответа', { body: item.kind === 'permission' ? `${item.tool}: ${item.summary}` : 'Вопрос в диалоге' });
-  }
 }
 
 function removePending(id) {
@@ -662,10 +773,6 @@ $('composer').addEventListener('submit', async (e) => {
     renderAttachments();
     autosize();
     await api(`api/conversations/${encodeURIComponent(st.id)}/messages`, { method: 'POST', body: { text, attachments } });
-    if (!st.me.asked && 'Notification' in window && Notification.permission === 'default') {
-      st.me.asked = true;
-      Notification.requestPermission();
-    }
     refreshConvs();
   } catch (err) {
     if (!input.value) { input.value = text; st.attachments = attachments; renderAttachments(); autosize(); }
@@ -764,15 +871,17 @@ async function openConnections() {
     info.appendChild(h('div', 'conn-title', c.title));
     let status = c.connected ? 'Подключено' + (c.account ? ` · ${c.account}` : '') : c.description;
     if (c.broken) status = 'Доступ истёк — переподключи';
-    info.appendChild(h('div', 'conn-status small ' + (c.broken ? 'bad' : c.connected ? 'good' : 'muted'), status));
+    else if (c.needs_upgrade) status = 'Появились Календарь и Почта — переподключи, чтобы их разрешить';
+    const redo = c.broken || c.needs_upgrade;
+    info.appendChild(h('div', 'conn-status small ' + (redo ? 'bad' : c.connected ? 'good' : 'muted'), status));
     row.appendChild(info);
-    const btn = h('button', 'btn ' + (c.connected && !c.broken ? '' : 'primary'),
-      c.broken ? 'Переподключить' : c.connected ? 'Отключить' : 'Подключить');
+    const btn = h('button', 'btn ' + (c.connected && !redo ? '' : 'primary'),
+      redo ? 'Переподключить' : c.connected ? 'Отключить' : 'Подключить');
     btn.type = 'button';
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       try {
-        if (c.connected && !c.broken) {
+        if (c.connected && !redo) {
           if (!confirm(`Отключить ${c.title}? Claude перестанет его видеть.`)) { btn.disabled = false; return; }
           await api(`api/connections/${c.key}/disconnect`, { method: 'POST' });
           openConnections();

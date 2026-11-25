@@ -32,6 +32,8 @@ from src.claude.auth_flow import is_auth_error
 from src.claude.executor import _base_cmd, SAFE_TOOLS, AUTO_APPROVED_TOOLS
 from src.claude.session_manager import session_manager, Session
 from src.connect import gateway
+from src.ops import monitor, usage
+from src.web import push
 from src.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
@@ -128,6 +130,7 @@ class Conversation:
         self._idle_task: Optional[asyncio.Task] = None
         self._starting = asyncio.Lock()
         self._mcp: Optional[gateway.Run] = None
+        self._last_text = ""
         self.last_used = time.time()
 
     # --- рассылка ---
@@ -198,6 +201,8 @@ class Conversation:
         except Busy:
             return
         self._emit({"type": "flushed", "message": render_message(session.messages[-1])})
+        if text:
+            self._last_text = text
 
     # --- процесс ---
 
@@ -303,6 +308,8 @@ class Conversation:
                 msg = "Процесс Claude убит — похоже, на сервере кончилась память"
             if msg:
                 self._emit({"type": "error", "text": msg})
+                await monitor.notify(f"⚠️ Веб: процесс Claude у @{self.profile.username} упал посреди ответа "
+                                     f"(код {code}).\n{msg[-400:]}", key=f"web-exit:{code}", cooldown=900)
             self._emit({"type": "turn_end", "stopped": self._interrupting})
         self._interrupting = False
         self._set_state("idle")
@@ -440,6 +447,7 @@ class Conversation:
 
         if t == "rate_limit_event":
             info = ev.get("rate_limit_info", {})
+            await usage.record_rate_limit(info)
             if info.get("status") not in (None, "allowed", "allowed_warning"):
                 resets = info.get("resetsAt")
                 when = time.strftime("%H:%M", time.localtime(resets)) if resets else "позже"
@@ -450,17 +458,24 @@ class Conversation:
             await self._on_result(ev)
 
     async def _on_result(self, ev: Dict[str, Any]) -> None:
+        usage.record_turn(self.user_id, self.profile.username, "web", ev, self.proc_prefs[0])
         self._flush()
         stopped = self._interrupting
         self._interrupting = False
         if ev.get("is_error") and not stopped:
             text = "; ".join(ev.get("errors") or []) or (ev.get("result") or "").strip() or ev.get("subtype", "ошибка")
             if is_auth_error(text):
+                await monitor.notify(f"🔐 Claude CLI разлогинился (веб, @{self.profile.username}): {text[:200]}\n"
+                                     "Войти заново — /login в личке с ботом.", key="auth", cooldown=3600)
                 text = ("У бота слетела авторизация в Claude. "
                         + ("Нажми /login в боте." if self.profile.is_owner else "Попроси владельца бота нажать /login."))
             self._emit({"type": "error", "text": text})
         self._emit({"type": "turn_end", "stopped": stopped,
                     "duration_ms": ev.get("duration_ms"), "cost": ev.get("total_cost_usd")})
+        if not stopped:
+            snippet = " ".join((self._last_text or "Готово.").split())[:160]
+            asyncio.create_task(push.send(self.user_id, "Claude ответил", snippet, url=f"./#{self.sid}", tag=self.sid))
+        self._last_text = ""
         self._set_state("idle")
         self.last_used = time.time()
         prefs = session_manager.load_prefs(self.user_id)
@@ -510,6 +525,9 @@ class Conversation:
         self.pending[rid] = item
         self._waiters[rid] = fut
         self._emit({"type": "pending", "item": item})
+        asyncio.create_task(push.send(
+            self.user_id, "Claude ждёт ответа" if kind == "question" else "Claude просит разрешение",
+            payload.get("tool") or "Вопрос в диалоге", url=f"./#{self.sid}", tag=self.sid))
         self._set_activity("Ждёт твоего ответа" if kind == "question" else "Ждёт разрешения")
         try:
             return await asyncio.wait_for(fut, PERMISSION_TIMEOUT)
@@ -539,6 +557,10 @@ class Conversation:
     async def send(self, text: str, attachments: List[Dict[str, Any]]) -> Dict[str, Any]:
         if self.sid in busy.telegram_busy:
             raise Busy("Этот диалог сейчас отвечает в Telegram — дождись ответа там.")
+        if self.state != "running":  # дописать в уже идущий ход можно и у края лимита
+            stop_text = usage.guard(self.profile)
+            if stop_text:
+                raise Busy(stop_text)
         content = text.strip()
         for a in attachments:
             kind = "изображения" if a.get("is_image") else "документа"

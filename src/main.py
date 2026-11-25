@@ -30,6 +30,8 @@ from src.bot.handlers import (
     effort_command,
     otp_command,
     connect_command,
+    monitor_here_command,
+    usage_command,
     pref_button_callback,
     switch_page_callback,
     text_message_handler,
@@ -43,6 +45,8 @@ from src.bot.handlers import (
 )
 from src.bot.filters import allowed_user_filter, owner_filter
 from src.bot.users import all_usernames, sync_guest_tokens
+from src.ops import access, monitor
+from src.ops.background import start_background
 from src.utils.logger import setup_logger
 
 
@@ -81,50 +85,66 @@ def main():
         )
         logger.info(f"Local Bot API server: {settings.telegram_api_base_url}")
     logger.info(f"Max incoming file size: {settings.max_download_mb} MB")
-    if settings.web_enabled:
-        # веб-интерфейс живёт в том же event loop: общие сессии и блокировки без IPC
-        from src.web import server as web_server
-
-        async def _start_web(app):
+    async def _post_init(app):
+        monitor.set_app(app)
+        if settings.web_enabled:
+            # веб-интерфейс живёт в том же event loop: общие сессии и блокировки без IPC
+            from src.web import server as web_server
             await web_server.start()
+        await start_background(app)
+        await monitor.notify("🤖 Бот запущен")
 
-        async def _stop_web(app):
+    async def _post_shutdown(app):
+        if settings.web_enabled:
+            from src.web import server as web_server
             await web_server.stop_server()
 
-        builder = builder.post_init(_start_web).post_shutdown(_stop_web)
+    builder = builder.post_init(_post_init).post_shutdown(_post_shutdown)
     application = builder.build()
+
+    # Всё — только в личке: в группах (чат мониторинга) Claude не отвечает,
+    # а /otp не светит код всем участникам.
+    private = filters.ChatType.PRIVATE
+    allowed = allowed_user_filter & private
 
     # Register command handlers (with user filter)
     application.add_handler(
-        CommandHandler("start", start_command, filters=allowed_user_filter)
+        CommandHandler("start", start_command, filters=allowed)
     )
     application.add_handler(
-        CommandHandler("help", help_command, filters=allowed_user_filter)
+        CommandHandler("help", help_command, filters=allowed)
     )
     application.add_handler(
-        CommandHandler("reset", reset_command, filters=allowed_user_filter)
+        CommandHandler("reset", reset_command, filters=allowed)
     )
     application.add_handler(
-        CommandHandler("switch", switch_command, filters=allowed_user_filter)
+        CommandHandler("switch", switch_command, filters=allowed)
     )
     application.add_handler(
-        CommandHandler("login", login_command, filters=owner_filter)
+        CommandHandler("login", login_command, filters=owner_filter & private)
     )
     application.add_handler(
-        CommandHandler("cancel_login", cancel_login_command, filters=owner_filter)
+        CommandHandler("cancel_login", cancel_login_command, filters=owner_filter & private)
     )
     application.add_handler(
-        CommandHandler("model", model_command, filters=allowed_user_filter)
+        CommandHandler("model", model_command, filters=allowed)
     )
     application.add_handler(
-        CommandHandler("otp", otp_command, filters=allowed_user_filter)
+        CommandHandler("otp", otp_command, filters=allowed)
     )
     application.add_handler(
-        CommandHandler("connect", connect_command, filters=allowed_user_filter)
+        CommandHandler("connect", connect_command, filters=allowed)
     )
     application.add_handler(
-        CommandHandler("effort", effort_command, filters=allowed_user_filter)
+        CommandHandler("effort", effort_command, filters=allowed)
     )
+
+    # Чат мониторинга назначает владелец — прямо в этом чате
+    application.add_handler(CommandHandler("monitor_here", monitor_here_command, filters=owner_filter))
+    application.add_handler(CommandHandler("usage", usage_command, filters=owner_filter & private))
+    # /otp от незнакомца — заявка на доступ в чат мониторинга
+    application.add_handler(CommandHandler("otp", access.unknown_otp, filters=private & ~allowed_user_filter))
+    application.add_handler(CallbackQueryHandler(access.decision, pattern="^acc_"))
 
     # Register callback query handlers (for inline buttons)
     application.add_handler(
@@ -152,19 +172,19 @@ def main():
     # Register message handlers (with user filter)
     application.add_handler(
         MessageHandler(
-            filters.TEXT & ~filters.COMMAND & allowed_user_filter,
+            filters.TEXT & ~filters.COMMAND & allowed,
             text_message_handler
         )
     )
     application.add_handler(
         MessageHandler(
-            filters.PHOTO & allowed_user_filter,
+            filters.PHOTO & allowed,
             photo_handler
         )
     )
     application.add_handler(
         MessageHandler(
-            filters.Document.ALL & allowed_user_filter,
+            filters.Document.ALL & allowed,
             document_handler
         )
     )

@@ -59,6 +59,41 @@ def _parse_guests(raw: str) -> Dict[str, UserProfile]:
 _OWNER = UserProfile(settings.allowed_username, Path(settings.workspace_dir))
 _GUESTS = _parse_guests(settings.guest_users)
 
+# Гости, одобренные кнопкой в чате мониторинга (src/ops/access.py), — в
+# data/guests.json, чтобы не трогать .env и не перезапускать бота.
+_GUESTS_FILE = Path(settings.data_dir) / "guests.json"
+
+
+def _load_dynamic_guests() -> None:
+    import json
+    try:
+        data = json.loads(_GUESTS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    for username, g in data.items():
+        _GUESTS.setdefault(username, UserProfile(username, Path(g["workspace"]), run_as=g["unix_user"]))
+
+
+def add_guest(username: str, unix_user: str, workspace: Path, user_id: int) -> UserProfile:
+    import json
+    import time
+    try:
+        data = json.loads(_GUESTS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {}
+    data[username] = {"unix_user": unix_user, "workspace": str(workspace), "user_id": user_id,
+                      "added": time.strftime("%Y-%m-%d %H:%M:%S")}
+    _GUESTS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    profile = _GUESTS[username] = UserProfile(username, workspace, run_as=unix_user)
+    return profile
+
+
+def guest_unix_users() -> set:
+    return {p.run_as for p in _GUESTS.values()}
+
+
+_load_dynamic_guests()
+
 
 def get_profile(username: Optional[str]) -> Optional[UserProfile]:
     if not username:
@@ -111,7 +146,7 @@ def read_file_as(profile: UserProfile, path: Path) -> bytes:
 GUEST_TOKEN_DIR = ".config/claude-bot"
 
 
-def sync_guest_tokens() -> None:
+def sync_guest_tokens(profiles=None) -> None:
     """Положить токен подписки (CLAUDE_CODE_OAUTH_TOKEN бота) каждому гостю в файл.
 
     Раньше токен шёл через `sudo --preserve-env`, и sudo записывал его значение
@@ -127,7 +162,7 @@ def sync_guest_tokens() -> None:
     token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
     if not token:
         return
-    for profile in _GUESTS.values():
+    for profile in (profiles if profiles is not None else list(_GUESTS.values())):
         script = ('umask 077; t=$(cat); mkdir -p "$HOME/{d}" && f="$HOME/{d}/oauth-token" && '
                   '{{ [ "$(cat "$f" 2>/dev/null)" = "$t" ] || printf %s "$t" > "$f"; }}'
                   ).format(d=GUEST_TOKEN_DIR)

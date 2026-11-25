@@ -9,7 +9,11 @@
 <meta name="robots" content="noindex">
 <title>Claude</title>
 <link rel="icon" href="static/icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="static/style.css?v=3">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Claude">
+<link rel="stylesheet" href="static/style.css?v=6">
 </head>
 <body>
 
@@ -38,8 +42,11 @@
       <button type="button" class="icon-btn" id="sidebar-close" title="Скрыть">✕</button>
     </div>
     <button type="button" class="new-chat" id="new-chat">＋ Новый диалог</button>
+    <input type="search" class="search" id="search" placeholder="Поиск по диалогам" autocomplete="off">
     <nav class="conv-list" id="conv-list"></nav>
     <button type="button" class="side-link" id="open-connections">🔌 Подключения</button>
+    <button type="button" class="side-link" id="open-usage" hidden>📊 Использование</button>
+    <button type="button" class="side-link" id="push-toggle" hidden>🔔 Включить уведомления</button>
     <div class="sidebar-foot">
       <span class="who" id="who"></span>
       <button type="button" class="btn-ghost small" id="logout">Выйти</button>
@@ -99,6 +106,17 @@
   </div>
 </div>
 
-<script src="static/app.js?v=3"></script>
+<div class="modal" id="usage" hidden>
+  <div class="modal-card wide viz-root" role="dialog" aria-labelledby="usage-title">
+    <div class="modal-head">
+      <h2 id="usage-title">Использование подписки</h2>
+      <button type="button" class="icon-btn" id="usage-close" title="Закрыть">✕</button>
+    </div>
+    <div id="usage-body"></div>
+  </div>
+</div>
+
+<script src="static/app.js?v=6"></script>
+<script src="static/usage.js?v=3"></script>
 </body>
 </html>

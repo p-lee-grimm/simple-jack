@@ -173,6 +173,33 @@ async def list_conversations(request: web.Request):
     return _json(out)
 
 
+async def search(request: web.Request):
+    q = request.query.get("q", "").strip().lower()
+    if len(q) < 2:
+        return _json([])
+    out = []
+    for s, _active in session_manager.list_sessions(request["user"].user_id):
+        hits = []
+        title = s.preview()
+        for idx, m in enumerate(s.messages):
+            meta = m.get("metadata") or {}
+            text = meta.get("text") if m.get("role") == "user" and "text" in meta else m.get("content", "")
+            low = (text or "").lower()
+            pos = low.find(q)
+            if pos < 0:
+                continue
+            a, b = max(0, pos - 60), min(len(text), pos + len(q) + 80)
+            hits.append({"idx": idx, "role": m.get("role"),
+                         "snippet": ("…" if a else "") + " ".join(text[a:b].split()) + ("…" if b < len(text) else "")})
+            if len(hits) >= 3:
+                break
+        if hits or q in title.lower():
+            out.append({"id": s.session_id, "title": title, "updated": s.last_activity.isoformat(), "hits": hits})
+        if len(out) >= 40:
+            break
+    return _json(out)
+
+
 async def create_conversation(request: web.Request):
     s = session_manager.create_detached_session(request["user"].user_id)
     return _json({"id": s.session_id})
@@ -368,6 +395,55 @@ async def download(request: web.Request):
     return web.Response(body=data, headers=headers)
 
 
+# --- PWA и пуши ---
+
+async def service_worker(request: web.Request):
+    # из корня приложения, а не /static/: SW управляет только страницами в своём каталоге и ниже
+    resp = web.FileResponse(STATIC / "sw.js")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Content-Type"] = "text/javascript"
+    return resp
+
+
+async def manifest(request: web.Request):
+    return web.json_response({
+        "name": "Claude", "short_name": "Claude", "start_url": "./", "scope": "./", "display": "standalone",
+        "background_color": "#f7f5ef", "theme_color": "#f7f5ef", "lang": "ru",
+        "icons": [{"src": "static/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                  {"src": "static/icon-512.png", "sizes": "512x512", "type": "image/png"},
+                  {"src": "static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}],
+    }, content_type="application/manifest+json")
+
+
+async def push_key(request: web.Request):
+    from src.web import push
+    return _json({"key": push.public_key(), "subscribed": push.has_subs(request["user"].user_id)})
+
+
+async def push_subscribe(request: web.Request):
+    from src.web import push
+    body = await request.json()
+    try:
+        if body.get("unsubscribe"):
+            push.unsubscribe(request["user"].user_id, str(body.get("endpoint", "")))
+        else:
+            push.subscribe(request["user"].user_id, body.get("subscription"))
+    except ValueError as e:
+        return _err(str(e), 400)
+    return _json({"ok": True})
+
+
+async def usage_report(request: web.Request):
+    if not request["profile"].is_owner:
+        return _err("forbidden", 403)
+    from src.ops import usage
+    try:
+        days = max(1, min(int(request.query.get("days", 30)), 90))
+    except ValueError:
+        days = 30
+    return _json(usage.report(days))
+
+
 # --- подключения (MCP) ---
 
 async def list_connections(request: web.Request):
@@ -444,6 +520,12 @@ def build_app() -> web.Application:
     r.add_post("/api/conversations/{sid}/resolve", resolve)
     r.add_post("/api/upload", upload)
     r.add_get("/api/file", download)
+    r.add_get("/api/usage", usage_report)
+    r.add_get("/api/search", search)
+    r.add_get("/sw.js", service_worker)
+    r.add_get("/manifest.webmanifest", manifest)
+    r.add_get("/api/push/key", push_key)
+    r.add_post("/api/push/subscribe", push_subscribe)
     r.add_get("/api/connections", list_connections)
     r.add_post("/api/connections/{provider}/start", connect_start)
     r.add_post("/api/connections/{provider}/disconnect", connect_remove)
