@@ -973,6 +973,21 @@ $('open-connections').addEventListener('click', () => { location.hash = 'connect
 $('conn-close').addEventListener('click', closeConnections);
 $('connections').addEventListener('click', (e) => { if (e.target.id === 'connections') closeConnections(); });
 
+// ---------- тема ----------
+
+const THEMES = [['auto', '🌓 Тема: как в системе'], ['light', '☀️ Тема: светлая'], ['dark', '🌙 Тема: тёмная']];
+function showTheme() {
+  const cur = window.ccwTheme ? window.ccwTheme.get() : 'auto';
+  $('theme-toggle').textContent = (THEMES.find(([k]) => k === cur) || THEMES[0])[1];
+}
+$('theme-toggle').addEventListener('click', () => {
+  const cur = window.ccwTheme.get();
+  const next = THEMES[(THEMES.findIndex(([k]) => k === cur) + 1) % THEMES.length][0];
+  window.ccwTheme.set(next);
+  showTheme();
+});
+showTheme();
+
 // ---------- публикации ----------
 
 async function openPublished() {

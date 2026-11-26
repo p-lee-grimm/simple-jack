@@ -16,8 +16,10 @@
   --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
+/* Тема: data-theme на <html> (ставит static/theme.js). Без него — как у системы. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #1f1e1c;
     --panel: #181816;
     --surface: #2a2926;
@@ -32,6 +34,22 @@
     --shadow: 0 2px 14px rgba(0, 0, 0, .35);
   }
 }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1f1e1c;
+  --panel: #181816;
+  --surface: #2a2926;
+  --border: #3a3834;
+  --text: #ebe8e0;
+  --muted: #9a958a;
+  --accent: #d97757;
+  --user: #34322e;
+  --code-bg: #262522;
+  --danger: #e0685f;
+  --ok: #7fbf8a;
+  --shadow: 0 2px 14px rgba(0, 0, 0, .35);
+}
+:root[data-theme="light"] { color-scheme: light; }
 
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
@@ -379,8 +397,9 @@ code { font-family: var(--mono); font-size: .88em; background: var(--code-bg); p
   --series-1: #2a78d6; --series-2: #eb6834; --series-3: #1baf7a; --series-4: #eda100; --series-5: #e87ba4;
 }
 @media (prefers-color-scheme: dark) {
-  .viz-root { --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; }
+  :root:not([data-theme="light"]) .viz-root { --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; }
 }
+:root[data-theme="dark"] .viz-root { --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; }
 .modal-card.wide { max-width: 760px; }
 .u-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 12px 0 18px; }
 .u-tile { border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
