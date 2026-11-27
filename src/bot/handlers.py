@@ -73,6 +73,29 @@ def _prune_downloads() -> None:
 _user_locks: Dict[int, asyncio.Lock] = {}
 
 
+# Идущие ответы гостей: id -> (stop_event, message) — их прерывает usage при исчерпании лимита
+_guest_runs: Dict[int, tuple] = {}
+
+
+async def _interrupt_guest_runs(text: str) -> None:
+    for stop_event, message in list(_guest_runs.values()):
+        if not stop_event.is_set():
+            try:
+                await message.reply_text(text)
+            except Exception:
+                pass
+            stop_event.set()
+
+
+def _register_interrupt_hook() -> None:
+    from src.ops import usage
+    if _interrupt_guest_runs not in usage.interrupt_hooks:
+        usage.interrupt_hooks.append(_interrupt_guest_runs)
+
+
+_register_interrupt_hook()
+
+
 # Тексты, присланные, пока Claude отвечал на прошлое: уйдут одним следующим ходом
 _queued_texts: Dict[int, List[str]] = {}
 
@@ -893,6 +916,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• Изображения\n"
         "• Документы\n"
         "• Голосовые и кружки — расшифрую и отвечу\n"
+        "• Семейная история: поиск предков по архивам и документам\n"
         "• Сохранение контекста диалога\n\n"
         "Команды:\n"
         "/start - показать это сообщение\n"
@@ -915,6 +939,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📖 <b>Справка по использованию бота</b>\n\n"
         "<b>Возможности:</b>\n"
         "🔹 Текстовые сообщения, изображения, документы, голосовые\n"
+        "🔹 Семейная история: поиск предков по архивам, метрикам и документам "
+        "(большие исследования удобнее в веб-интерфейсе — /otp)\n"
         "🔹 Контекст диалога сохраняется в сессии\n"
         "🔹 Созданные Claude файлы отправляются вам\n"
         "🔹 Запросы разрешений и вопросы от Claude — через кнопки\n"
@@ -1282,6 +1308,8 @@ async def _handle_claude_request_locked(
         question_request_ids,
     )
 
+    if not profile.is_owner:
+        _guest_runs[id(stop_event)] = (stop_event, update.message)
     try:
         response = await execute_claude(
             message=user_message,
@@ -1351,6 +1379,7 @@ async def _handle_claude_request_locked(
         await send_tool_activity_log(update, response.tool_actions)
         logger.info("_handle_claude_request complete")
     finally:
+        _guest_runs.pop(id(stop_event), None)
         for rid in perm_request_ids:
             permission_manager.cancel(rid)
         for rid in question_request_ids:

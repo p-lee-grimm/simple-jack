@@ -973,6 +973,31 @@ $('open-connections').addEventListener('click', () => { location.hash = 'connect
 $('conn-close').addEventListener('click', closeConnections);
 $('connections').addEventListener('click', (e) => { if (e.target.id === 'connections') closeConnections(); });
 
+// ---------- подсказки на пустом экране ----------
+
+const STARTERS = [
+  ['🌳', 'Исследовать родословную', 'Помоги исследовать историю моей семьи. Вот что я знаю: '],
+  ['📜', 'Прочитать старый документ', 'Прочитай старый документ (прикреплю фото): что в нём написано, о ком и когда? '],
+  ['⏰', 'Поставить напоминание', 'Напомни мне '],
+  ['✍️', 'Помочь с текстом', 'Помоги написать '],
+];
+(function renderStarters() {
+  const box = $('starters');
+  for (const [icon, title, text] of STARTERS) {
+    const b = h('button', 'starter');
+    b.type = 'button';
+    b.append(h('span', 'starter-icon', icon), h('span', null, title));
+    b.addEventListener('click', () => {
+      input.value = text;
+      autosize();
+      updateSend();
+      input.focus();
+      input.setSelectionRange(text.length, text.length);
+    });
+    box.appendChild(b);
+  }
+})();
+
 // ---------- тема ----------
 
 const THEMES = [['auto', '🌓 Тема: как в системе'], ['light', '☀️ Тема: светлая'], ['dark', '🌙 Тема: тёмная']];

@@ -340,3 +340,20 @@ nginx отдаёт `/docs/<token>` сначала simplejack (ссылки traba
 HTML/SVG — с CSP `sandbox` без `allow-same-origin` (скрипты работают, но не от имени
 зрителя на нашем домене, где у него кука входа), PDF и картинки — в браузере, прочее —
 скачиванием. Везде `X-Robots-Tag: noindex`. Гость публикует только из своей папки и своими правами.
+
+## Навыки (skills) для всех
+
+Общие навыки Claude лежат в `/opt/claude-skills/<имя>` (root, только чтение — Claude
+гостя не может их испортить или «обновить»), каждому пользователю — ссылки в
+`~/.claude/skills/` (`ops/link-skills.sh`; для новых гостей вызывается из
+`add-guest.sh`). Навык подхватывается сам по смыслу запроса. Обновление —
+`sj-skills-update.timer` (пн 05:00, `ops/update_skills.py`), о новой версии — в
+мониторинг. Сейчас: [ex-ussr-kinship-research](https://github.com/DenisSergeevitch/ex-ussr-kinship-research)
+(генеалогия). Добавить навык: `sudo git clone <repo> /opt/claude-skills/<имя>`, затем
+`link-skills.sh` для всех.
+
+Всем в `--append-system-prompt` (executor `_COMMON_PROMPT`/`_CHANNEL_PROMPT`): нет
+браузера — предлагать пользователю открыть сайт с входом/капчей самому; навыки не
+обновлять; отчёты можно публиковать; в Telegram ответ ≤30 мин — долгое предлагать
+делать в вебе. На 95% пятичасового окна идущие ответы гостей прерываются
+(`usage.interrupt_hooks`, веб и бот).

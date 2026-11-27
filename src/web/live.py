@@ -695,6 +695,17 @@ def _telegram_event(sid: str, kind: str, message: Optional[Dict[str, Any]]) -> N
 busy.web_notify = _telegram_event
 
 
+async def _interrupt_guests(text: str) -> None:
+    """Лимит подписки на исходе — прервать идущие ответы гостей (владельца не трогаем)."""
+    for conv in list(_convs.values()):
+        if not conv.profile.is_owner and conv.state == "running":
+            conv._emit({"type": "error", "text": text})
+            await conv.stop()
+
+
+usage.interrupt_hooks.append(_interrupt_guests)
+
+
 async def restart_idle(user_id: int) -> None:
     """Подключения пользователя изменились — простаивающие процессы закрыть,
     следующий ход поднимет процесс уже с новым набором MCP."""

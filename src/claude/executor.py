@@ -41,6 +41,26 @@ _GUEST_SYSTEM_PROMPT = (
     "пытайся это обойти."
 )
 
+# Для всех (и владельца): общие правила среды бота. Отдельно от гостевого — его
+# показываем только гостям.
+_COMMON_PROMPT = (
+    "У тебя нет браузера, в котором можно войти на сайт или пройти капчу. Если нужный "
+    "источник требует входа, капчи или работает только в браузере — не бросай этот путь "
+    "молча: предложи пользователю открыть его самому, дай прямую ссылку и что именно там "
+    "ввести или найти, и попроси прислать результат (текст, фото или скриншот). "
+    "Остальные источники при этом проверяй дальше. "
+    "Навыки (skills) ставит и обновляет владелец бота: не предлагай их обновлять и не меняй "
+    "их файлы. Готовый отчёт или файл можно отдать по публичной ссылке инструментом "
+    "publish_file — предложи, если результат захотят показать родственникам."
+)
+_CHANNEL_PROMPT = {
+    "web": "Пользователь пишет из веб-интерфейса.",
+    "telegram": ("Пользователь пишет в Telegram, и там один ответ ограничен 30 минутами. Если "
+                 "задача явно на часы (например, большое генеалогическое исследование), в начале "
+                 "предупреди и предложи продолжить в веб-интерфейсе — там ограничения нет; вход "
+                 "по коду из команды /otp. Диалог там тот же."),
+}
+
 
 def _base_cmd(profile: UserProfile, model: Optional[str], effort: Optional[str],
               live: bool = False) -> list:
@@ -67,11 +87,11 @@ def _base_cmd(profile: UserProfile, model: Optional[str], effort: Optional[str],
         cmd += ["--model", model]
     if effort:
         cmd += ["--effort", effort]
+    prompt = _COMMON_PROMPT + " " + _CHANNEL_PROMPT["web" if live else "telegram"]
     if not profile.is_owner:
-        cmd += [
-            "--dangerously-skip-permissions",
-            "--append-system-prompt", _GUEST_SYSTEM_PROMPT.format(workspace=profile.workspace_dir),
-        ]
+        cmd += ["--dangerously-skip-permissions"]
+        prompt = _GUEST_SYSTEM_PROMPT.format(workspace=profile.workspace_dir) + " " + prompt
+    cmd += ["--append-system-prompt", prompt]
     return cmd
 
 

@@ -456,3 +456,12 @@ code { font-family: var(--mono); font-size: .88em; background: var(--code-bg); p
 .pub-btns { display: flex; gap: 6px; flex-shrink: 0; }
 a.conn-title { color: var(--text); text-decoration: none; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 a.conn-title:hover { text-decoration: underline; }
+
+/* ---------- подсказки на пустом экране ---------- */
+.starters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin: 22px auto 0; max-width: 620px; }
+.starter {
+  display: flex; align-items: center; gap: 8px; text-align: left; padding: 10px 12px; font-size: 14px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text);
+}
+.starter:hover { border-color: var(--muted); }
+.starter-icon { font-size: 18px; }

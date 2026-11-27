@@ -16,4 +16,5 @@ setfacl -R -m "u:admin:rwX,d:u:admin:rwX,d:u:$u:rwX" "$home"
 setfacl -m "u:$u:---" /home/admin
 [ -e "$home/workspace/CLAUDE.md" ] || sudo -u "$u" tee "$home/workspace/CLAUDE.md" < "$BOT_DIR/config/guest-CLAUDE.md" >/dev/null
 [ -e "$home/workspace/memory.md" ] || printf '# Память\n\n_Пока пусто._\n' | sudo -u "$u" tee "$home/workspace/memory.md" >/dev/null
+sh "$BOT_DIR/ops/link-skills.sh" "$u" >/dev/null
 echo "ok $home/workspace"

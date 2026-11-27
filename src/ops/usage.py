@@ -21,8 +21,15 @@ from src.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
 
-STOP_AT = 0.90
-NOTIFY_AT = (0.75, 0.90, 1.0)
+STOP_AT = 0.90       # гостям не начинать новые ответы
+INTERRUPT_AT = 0.95  # …и прервать уже идущие
+NOTIFY_AT = (0.75, 0.90, 0.95, 1.0)
+INTERRUPT_TEXT = ("⏸ Общий лимит подписки Claude почти исчерпан — остановил ответ, чтобы не "
+                  "занять весь лимит. Продолжим через {left}, когда он сбросится.")
+
+# Остановить идущие ответы гостей: веб и бот регистрируют сюда по функции
+# async hook(text) — вызываются один раз на окно при переходе INTERRUPT_AT
+interrupt_hooks: list = []
 WINDOW_TITLES = {"five_hour": "5 часов", "seven_day": "7 дней", "seven_day_opus": "7 дней (Opus)",
                  "seven_day_sonnet": "7 дней (Sonnet)"}
 
@@ -78,9 +85,21 @@ async def record_rate_limit(info: Dict[str, Any]) -> None:
             for k in [k for k in notified if k.split(":", 1)[0] == name and k != key]:
                 del notified[k]
             from src.ops import monitor
-            extra = " Гости остановлены до сброса." if name == "five_hour" and util >= STOP_AT else ""
+            extra = (" Идущие ответы гостей прерваны." if name == "five_hour" and util >= INTERRUPT_AT else
+                     " Гости остановлены до сброса." if name == "five_hour" and util >= STOP_AT else "")
             await monitor.notify(f"📊 Лимит подписки «{WINDOW_TITLES.get(name, name)}»: {util:.0%}, "
                                  f"сброс через {_fmt_left(resets or 0)}.{extra}")
+        if name == "five_hour" and util >= INTERRUPT_AT:
+            done_int = _rl.setdefault("interrupted", {})
+            if not done_int.get(str(resets)):
+                done_int.clear()
+                done_int[str(resets)] = True
+                text = INTERRUPT_TEXT.format(left=_fmt_left(resets or 0))
+                for hook in list(interrupt_hooks):
+                    try:
+                        await hook(text)
+                    except Exception as e:
+                        logger.warning(f"Interrupt hook failed: {e}")
     if info.get("status") == "rejected":
         from src.ops import monitor
         await monitor.notify("⛔ Подписка Claude упёрлась в лимит — ответы не идут до сброса.",
