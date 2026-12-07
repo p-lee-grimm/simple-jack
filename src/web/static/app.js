@@ -505,6 +505,8 @@ function toolIcon(name) {
 
 function fileUrl(path) { return 'api/file?path=' + encodeURIComponent(path); }
 const IMG_RE = /\.(png|jpe?g|gif|webp)$/i;
+// без кавычек в подписи и пути: они идут в атрибуты, а esc() кавычки не экранирует
+const MD_IMG_RE = /!\[([^\]\n"]*)\]\(([^\s)"]+)\)/g;
 
 function renderMessage(m) {
   if (m.role === 'user') {
@@ -544,9 +546,20 @@ function renderMessage(m) {
   for (const b of blocks) el.appendChild(renderBlock(b));
   if (m.files && m.files.length) {
     const f = h('div', 'files');
-    f.appendChild(h('div', 'files-title muted', 'Файлы'));
-    for (const p of m.files) f.appendChild(fileChip(p, p.split('/').pop()));
-    el.appendChild(f);
+    // картинки, уже вставленные в текст через ![](путь), второй раз не показываем
+    const shown = new Set(blocks.filter((b) => b.type === 'text').flatMap((b) => [...(b.text || '').matchAll(MD_IMG_RE)].map((x) => x[2])));
+    const pics = m.files.filter((p) => IMG_RE.test(p) && !shown.has(p));
+    const rest = m.files.filter((p) => !IMG_RE.test(p));
+    if (pics.length) {
+      const g = h('div', 'msg-images');
+      for (const p of pics) g.appendChild(imageLink(p, p.split('/').pop()));
+      el.appendChild(g);
+    }
+    if (rest.length) {
+      f.appendChild(h('div', 'files-title muted', 'Файлы'));
+      for (const p of rest) f.appendChild(fileChip(p, p.split('/').pop()));
+      el.appendChild(f);
+    }
   }
   const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
   if (text) {
@@ -559,6 +572,28 @@ function renderMessage(m) {
     el.appendChild(actions);
   }
   return el;
+}
+
+// Картинка из папки (через api/file) — превью, по нажатию открывается целиком.
+// Ссылка на скачивание рядом: на телефоне так проще сохранить, чем долгим нажатием.
+function imageLink(path, name) {
+  const fig = h('figure', 'msg-image');
+  const a = h('a');
+  a.href = fileUrl(path);
+  a.target = '_blank';
+  const img = h('img');
+  img.src = fileUrl(path);
+  img.alt = name;
+  img.loading = 'lazy';
+  img.addEventListener('error', () => fig.replaceWith(fileChip(path, name)));
+  a.appendChild(img);
+  const cap = h('figcaption', 'muted small');
+  const dl = h('a', null, '⬇ ' + name);
+  dl.href = fileUrl(path);
+  dl.setAttribute('download', name);
+  cap.appendChild(dl);
+  fig.append(a, cap);
+  return fig;
 }
 
 function fileChip(path, name) {
@@ -1198,6 +1233,13 @@ function inline(s) {
   let t = esc(s).replace(/`([^`\n]+)`/g, (_, c) => {
     const m = c.match(/^(https?:\/\/|a-maksimov\.me\/)\S+$/);
     return stash(m ? `<code>${anchor(c)}</code>` : `<code>${c}</code>`);
+  });
+  // ![подпись](/абсолютный/путь.png) — картинка из папки; внешние адреса не грузим
+  t = t.replace(MD_IMG_RE, (all, alt, p) => {
+    if (!p.startsWith('/') || !IMG_RE.test(p)) return all;
+    const raw = p.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    const url = fileUrl(raw);
+    return stash(`<a class="md-img" href="${url}" target="_blank"><img src="${url}" alt="${alt}" loading="lazy"></a>`);
   });
   t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, txt, url) => stash(anchor(url, txt)));
   t = t.replace(URL_RE, (u) => stash(anchor(u)));

@@ -19,6 +19,7 @@
 import asyncio
 import json
 import os
+import re
 import signal
 import time
 import uuid
@@ -37,6 +38,7 @@ from src.web import push
 from src.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
+_IMAGE_RE = re.compile(r"\.(png|jpe?g|gif|webp)$", re.I)  # как INLINE_IMAGES в server.py
 
 PERMISSION_TIMEOUT = 30 * 60
 TOOL_DETAIL_MAX = 2000
@@ -410,8 +412,14 @@ class Conversation:
                     block = {"type": "tool", "id": b.get("id"), "name": name,
                              "summary": tool_summary(name, inp), "detail": tool_detail(name, inp)}
                     self.blocks.append(block)
+                    p = None
                     if name in ("Write", "Edit", "NotebookEdit"):
                         p = inp.get("file_path") or inp.get("notebook_path")
+                    elif name == "Read" and _IMAGE_RE.search(inp.get("file_path") or ""):
+                        # картинку, которую Claude посмотрел (график, скриншот), показываем и
+                        # человеку — как в Telegram, где прочитанные файлы тоже можно скачать
+                        p = inp.get("file_path")
+                    if p:
                         if p and p not in self.files:
                             self.files.append(str(Path(self.profile.workspace_dir, p)))
                     self._emit({"type": "tool", "block": block})
