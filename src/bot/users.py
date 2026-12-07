@@ -167,6 +167,15 @@ def read_file_as(profile: UserProfile, path: Path) -> bytes:
     return result.stdout
 
 
+def delete_file_as(profile: UserProfile, path: Path) -> None:
+    """Delete one regular file with the profile's own permissions (a guest can't touch ours)."""
+    if profile.is_owner:
+        path.unlink()
+        return
+    subprocess.run(_sudo(profile.run_as, "rm", "-f", "--", str(path)),
+                   check=True, capture_output=True, timeout=30)
+
+
 GUEST_TOKEN_DIR = ".config/claude-bot"
 
 

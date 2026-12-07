@@ -322,6 +322,7 @@ function newConv() {
   $('empty').hidden = false;
   $('title').textContent = 'Новый диалог';
   $('rename').hidden = $('delete').hidden = true;
+  setFiles([]);
   setBanner('');
   setState('idle', '');
   renderConvs();
@@ -344,6 +345,8 @@ function openConv(id) {
   $('empty').hidden = true;
   $('thread').textContent = '';
   $('rename').hidden = $('delete').hidden = false;
+  setFiles([]);
+  loadFiles();
   renderConvs();
   let resolveReady;
   st.ready = new Promise((r) => { resolveReady = r; });
@@ -438,11 +441,12 @@ function handleEvent(ev) {
     case 'resolved': removePending(ev.id); break;
     case 'state': setState(ev.state, ev.activity, ev.started); break;
     case 'activity': setActivity(ev.activity); break;
-    case 'tg_busy': setTgBusy(ev.value, ev.started); break;
+    case 'tg_busy': setTgBusy(ev.value, ev.started); if (!ev.value) loadFiles(); break;
     case 'error': insertBeforeTyping(h('div', 'notice error', ev.text)); break;
     case 'turn_end':
       if (ev.stopped) insertBeforeTyping(h('div', 'notice', 'Остановлено'));
       refreshConvs();
+      loadFiles();
       break;
   }
   scrollDown();
@@ -1086,6 +1090,102 @@ async function openPublished() {
 $('open-published').addEventListener('click', openPublished);
 $('pub-close').addEventListener('click', () => { $('published').hidden = true; });
 $('published').addEventListener('click', (e) => { if (e.target.id === 'published') e.target.hidden = true; });
+
+// ---------- файлы диалога (📁 справа сверху) ----------
+// Всё, что ходы этого диалога создали или изменили в папке (и из веба, и из Telegram).
+// Удалённые с диска пропадают сами; удалить/опубликовать можно только файл из этого списка.
+
+let filesSeq = 0;
+
+async function loadFiles() {
+  const id = st.id;
+  if (!id) return;
+  const seq = ++filesSeq;
+  try {
+    const r = await api(`api/conversations/${encodeURIComponent(id)}/files`);
+    if (seq === filesSeq && st.id === id) setFiles(r.files);
+  } catch (_) { /* панель — не главное */ }
+}
+
+function humanSize(n) {
+  if (n < 1024) return `${n} Б`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} КБ`;
+  return `${(n / 1024 / 1024).toFixed(1)} МБ`;
+}
+
+function setFiles(files) {
+  st.files = files || [];
+  $('files-btn').hidden = !st.files.length;
+  $('files-count').textContent = st.files.length;
+  if (!st.files.length) toggleFiles(false);
+  const list = $('files-list');
+  list.textContent = '';
+  for (const f of st.files) list.appendChild(fileRow(f));
+}
+
+function fileRow(f) {
+  const row = h('div', 'file-row');
+  const info = h('div', 'file-row-info');
+  const a = h('a', 'file-row-name', f.name);
+  a.href = fileUrl(f.path);
+  a.target = '_blank';
+  a.title = f.rel;
+  if (!IMG_RE.test(f.path)) a.setAttribute('download', f.name);
+  const when = new Date(f.mtime * 1000).toLocaleString('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const meta = h('div', 'small muted', `${humanSize(f.size)} · ${when}`);
+  info.append(a, meta);
+  if (f.url) {
+    const pub = h('a', 'small file-row-pub', '🌐 ' + f.url.replace(/^https?:\/\//, ''));
+    pub.href = f.url; pub.target = '_blank'; pub.rel = 'noopener';
+    info.appendChild(pub);
+  }
+  const btns = h('div', 'file-row-btns');
+  const dl = h('a', 'icon-btn', '⬇');
+  dl.href = fileUrl(f.path); dl.title = 'Скачать'; dl.setAttribute('download', f.name);
+  const share = h('button', 'icon-btn', '🔗');
+  share.type = 'button';
+  share.title = f.url ? 'Обновить публикацию и скопировать ссылку' : 'Опубликовать по ссылке';
+  share.addEventListener('click', () => shareFile(f));
+  const del = h('button', 'icon-btn danger', '🗑');
+  del.type = 'button'; del.title = 'Удалить файл';
+  del.addEventListener('click', () => deleteFile(f));
+  btns.append(dl, share, del);
+  row.append(info, btns);
+  return row;
+}
+
+async function shareFile(f) {
+  if (!f.url && !confirm(`Опубликовать «${f.name}»? Открыть сможет любой, у кого есть ссылка.`)) return;
+  try {
+    const r = await api(`api/conversations/${encodeURIComponent(st.id)}/files/publish`, { method: 'POST', body: { path: f.path } });
+    try { await navigator.clipboard.writeText(r.url); toast(r.updated ? 'Обновлено, ссылка скопирована' : 'Опубликовано, ссылка скопирована'); }
+    catch (_) { prompt('Ссылка:', r.url); }
+    loadFiles();
+  } catch (e) { toast(e.message); }
+}
+
+async function deleteFile(f) {
+  if (!confirm(`Удалить файл «${f.name}» из папки? Вернуть его не получится.` +
+    (f.url ? '\nОпубликованная копия по ссылке останется — её можно снять в «Публикациях».' : ''))) return;
+  try {
+    await api(`api/conversations/${encodeURIComponent(st.id)}/files?path=${encodeURIComponent(f.path)}`, { method: 'DELETE' });
+    toast('Файл удалён');
+    loadFiles();
+  } catch (e) { toast(e.message); }
+}
+
+function toggleFiles(open) {
+  const pop = $('files-pop');
+  pop.hidden = !open;
+  $('files-btn').setAttribute('aria-expanded', String(open));
+  if (open) loadFiles();
+}
+$('files-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleFiles($('files-pop').hidden); });
+$('files-close').addEventListener('click', () => toggleFiles(false));
+document.addEventListener('click', (e) => {
+  if (!$('files-pop').hidden && !$('files-pop').contains(e.target)) toggleFiles(false);
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('files-pop').hidden) toggleFiles(false); });
 
 // ---------- переименование / удаление ----------
 

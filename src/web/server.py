@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 from aiohttp import web
 
 from config.settings import settings
-from src.bot.users import get_profile, read_file_as
+from src.bot.users import get_profile, read_file_as, delete_file_as
 from src.claude import busy
 from src.claude.executor import MODEL_ALIASES, EFFORT_LEVELS
 from src.claude.session_manager import session_manager
@@ -184,6 +184,85 @@ async def published_revoke(request: web.Request):
     if not publish.revoke(request["user"].user_id, request.match_info["token"]):
         return _err("not found", 404)
     return _json({"ok": True})
+
+
+# --- файлы диалога (панель «Файлы» в вебе) ---
+
+def _conversation_files(request: web.Request) -> Optional[dict]:
+    """{путь: время сообщения} — файлы, которые ходы этого диалога создали или изменили
+    (meta.files сообщений, и из веба, и из Telegram). None — диалога нет или он чужой."""
+    session = session_manager.load_session(request["user"].user_id, request.match_info["sid"])
+    if session is None:
+        return None
+    out = {}
+    for m in session.messages:
+        for f in (m.get("metadata") or {}).get("files") or []:
+            out[f] = m.get("timestamp") or ""
+    return out
+
+
+def _owned_file(request: web.Request, raw: str) -> Optional[Path]:
+    """Путь из списка файлов диалога, обычный файл и (у гостя) в его папке."""
+    files = _conversation_files(request)
+    if not files or raw not in files:
+        return None
+    path, profile = Path(raw), request["profile"]
+    if not profile.is_owner and not profile.contains(path):
+        return None
+    return path if path.is_file() and not path.is_symlink() else None
+
+
+async def conversation_files(request: web.Request):
+    files = _conversation_files(request)
+    if files is None:
+        return _err("not found", 404)
+    profile = request["profile"]
+    published = {e["src"]: e for e in publish.list_for(request["user"].user_id)}
+    items = []
+    for raw in files:
+        path = Path(raw)
+        if not profile.is_owner and not profile.contains(path):
+            continue
+        try:
+            st = path.lstat()
+        except OSError:
+            continue  # удалён — из панели пропадает
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            rel = str(path.relative_to(profile.workspace_dir))
+        except ValueError:
+            rel = raw
+        pub = published.get(str(path.resolve()) if profile.is_owner else raw)
+        items.append({"path": raw, "name": path.name, "rel": rel, "size": st.st_size, "mtime": st.st_mtime,
+                      "url": pub and pub["url"], "token": pub and pub["token"]})
+    items.sort(key=lambda x: -x["mtime"])
+    return _json({"files": items})
+
+
+async def conversation_file_delete(request: web.Request):
+    path = _owned_file(request, request.query.get("path", ""))
+    if path is None:
+        return _err("Такого файла в этом диалоге нет", 404)
+    try:
+        await asyncio.to_thread(delete_file_as, request["profile"], path)
+    except Exception as e:
+        logger.warning(f"Web: delete {path} failed: {e}")
+        return _err("Не получилось удалить файл", 500)
+    logger.info(f"Web: user {request['user'].user_id} deleted {path}")
+    return _json({"ok": True})
+
+
+async def conversation_file_publish(request: web.Request):
+    body = await request.json()
+    path = _owned_file(request, str(body.get("path", "")))
+    if path is None:
+        return _err("Такого файла в этом диалоге нет", 404)
+    try:
+        r = await asyncio.to_thread(publish.publish, request["user"].user_id, request["profile"], str(path))
+    except ValueError as e:
+        return _err(str(e), 400)
+    return _json(r)
 
 
 async def search(request: web.Request):
@@ -555,6 +634,9 @@ def build_app() -> web.Application:
     r.add_post("/api/conversations/{sid}/resolve", resolve)
     r.add_post("/api/upload", upload)
     r.add_get("/api/file", download)
+    r.add_get("/api/conversations/{sid}/files", conversation_files)
+    r.add_delete("/api/conversations/{sid}/files", conversation_file_delete)
+    r.add_post("/api/conversations/{sid}/files/publish", conversation_file_publish)
     r.add_get("/api/usage", usage_report)
     r.add_get("/api/search", search)
     r.add_get("/pub/{token}", publish.serve)

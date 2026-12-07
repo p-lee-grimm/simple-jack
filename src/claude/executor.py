@@ -9,6 +9,7 @@ from typing import List, Optional, Set, Callable, Awaitable, Dict, Any
 from dataclasses import dataclass, field
 from config.settings import settings
 from src.bot.users import UserProfile, kill_all_processes
+from src.claude import workspace_snapshot
 from src.utils.logger import setup_logger
 from src.ops import usage
 
@@ -147,21 +148,6 @@ class ClaudeResponse:
     error: Optional[str] = None
     tool_actions: List[ToolAction] = field(default_factory=list)
 
-
-_SKIP_DIRS = {'.git', 'node_modules', '__pycache__', '.venv', '.claude'}
-
-
-def get_workspace_files(workspace_dir: Path) -> Set[Path]:
-    """Get set of all files in workspace directory, skipping large/internal dirs."""
-    if not workspace_dir.exists():
-        return set()
-
-    files = set()
-    for dirpath, dirnames, filenames in os.walk(workspace_dir):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-        for fname in filenames:
-            files.add(Path(dirpath) / fname)
-    return files
 
 
 def _extract_text_from_events(events: list) -> str:
@@ -553,7 +539,7 @@ async def _execute_claude(
         workspace_dir = profile.workspace_dir
         workspace_dir.mkdir(parents=True, exist_ok=True)
 
-        files_before = await asyncio.to_thread(get_workspace_files, workspace_dir)
+        files_before = await asyncio.to_thread(workspace_snapshot.snapshot, workspace_dir)
 
         # Combine safe tools with any pre-approved tools (session or always)
         mcp_args = mcp_run.args if mcp_run else ([] if profile.is_owner else ["--strict-mcp-config"])
@@ -725,11 +711,12 @@ async def _execute_claude(
             logger.warning(f"Claude CLI returned empty output! Exit code: {exit_code}")
 
         # Snapshot files after execution
-        files_after = await asyncio.to_thread(get_workspace_files, workspace_dir)
-        new_files = files_after - files_before
+        # новые и изменённые (в т.ч. перезаписанные скриптом через Bash) — по снимку папки
+        files_after = await asyncio.to_thread(workspace_snapshot.snapshot, workspace_dir)
+        created_files = workspace_snapshot.changed(files_before, files_after)
 
-        # Also collect files explicitly written via Write tool (catches overwrites of existing files)
-        written_files: set[Path] = set()
+        # Write за пределами папки (у владельца) снимок не видит — добираем по инструменту
+        seen = set(created_files)
         for event in events:
             if event.get("type") != "assistant":
                 continue
@@ -740,15 +727,10 @@ async def _execute_claude(
                         p = Path(raw_path)
                         if not p.is_absolute():
                             p = workspace_dir / p
-                        if p.exists():
-                            written_files.add(p)
-
-        all_files = new_files | written_files
-        created_files = [
-            f for f in all_files
-            if not any(part.startswith('.claude') for part in f.parts)
-            and f.suffix not in ['.log', '.tmp']
-        ]
+                        if p not in seen and p.is_file() and not any(
+                                part.startswith('.claude') for part in p.parts):
+                            seen.add(p)
+                            created_files.append(p)
 
         if created_files:
             logger.info(f"Created files: {[str(f) for f in created_files]}")

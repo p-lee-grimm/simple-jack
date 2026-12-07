@@ -31,6 +31,7 @@ from src.bot.users import UserProfile, kill_all_processes
 from src.claude import busy
 from src.claude.auth_flow import is_auth_error
 from src.claude.executor import _base_cmd, SAFE_TOOLS, AUTO_APPROVED_TOOLS
+from src.claude import workspace_snapshot
 from src.claude.session_manager import session_manager, Session
 from src.connect import gateway
 from src.ops import monitor, usage
@@ -130,6 +131,7 @@ class Conversation:
         self._stderr: List[str] = []
         self._tasks: List[asyncio.Task] = []
         self._idle_task: Optional[asyncio.Task] = None
+        self._snap: Optional[workspace_snapshot.Snapshot] = None  # папка на начало хода
         self._starting = asyncio.Lock()
         self._mcp: Optional[gateway.Run] = None
         self._last_text = ""
@@ -473,8 +475,19 @@ class Conversation:
         if t == "result":
             await self._on_result(ev)
 
+    async def _collect_changed_files(self) -> None:
+        """Файлы, созданные/изменённые за ход чем угодно (и скриптом через Bash) — к файлам хода."""
+        before, self._snap = self._snap, None
+        if before is None:
+            return
+        after = await asyncio.to_thread(workspace_snapshot.snapshot, self.profile.workspace_dir)
+        for p in workspace_snapshot.changed(before, after):
+            if str(p) not in self.files:
+                self.files.append(str(p))
+
     async def _on_result(self, ev: Dict[str, Any]) -> None:
         usage.record_turn(self.user_id, self.profile.username, "web", ev, self.proc_prefs[0])
+        await self._collect_changed_files()
         self._flush()
         stopped = self._interrupting
         self._interrupting = False
@@ -589,6 +602,8 @@ class Conversation:
         if self._idle_task:
             self._idle_task.cancel()
             self._idle_task = None
+        if self.state != "running":
+            self._snap = await asyncio.to_thread(workspace_snapshot.snapshot, self.profile.workspace_dir)
         if self.state == "running":
             self._flush()  # всё сказанное до вброса — отдельным куском, как и было по времени
 

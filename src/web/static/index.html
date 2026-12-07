@@ -14,7 +14,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Claude">
 <script src="static/theme.js?v=1"></script>
-<link rel="stylesheet" href="static/style.css?v=11">
+<link rel="stylesheet" href="static/style.css?v=12">
 </head>
 <body>
 
@@ -62,10 +62,16 @@
       <button type="button" class="icon-btn" id="sidebar-open" title="Диалоги">☰</button>
       <div class="title" id="title" title="Переименовать">Новый диалог</div>
       <div class="top-actions">
+        <button type="button" class="files-btn" id="files-btn" title="Файлы диалога" hidden aria-expanded="false">📁 <span id="files-count">0</span></button>
         <button type="button" class="icon-btn" id="rename" title="Переименовать" hidden>✎</button>
         <button type="button" class="icon-btn" id="delete" title="Удалить диалог" hidden>🗑</button>
       </div>
     </header>
+    <div class="files-pop" id="files-pop" hidden role="dialog" aria-label="Файлы диалога">
+      <div class="files-pop-head"><span>Файлы диалога</span>
+        <button type="button" class="icon-btn" id="files-close" title="Закрыть">✕</button></div>
+      <div class="files-pop-list" id="files-list"></div>
+    </div>
 
     <div class="scroll" id="scroll">
       <div class="thread" id="thread"></div>
@@ -133,7 +139,7 @@
   </div>
 </div>
 
-<script src="static/app.js?v=14"></script>
+<script src="static/app.js?v=15"></script>
 <script src="static/usage.js?v=4"></script>
 </body>
 </html>

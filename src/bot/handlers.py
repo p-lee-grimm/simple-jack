@@ -688,17 +688,17 @@ async def send_created_files(update: Update, created_files):
             size = file_path.stat().st_size
             if size > settings.max_upload_bytes:
                 warnings.append(
-                    f"⚠️ {file_path.name} — слишком большой (> {settings.max_upload_mb} MB)"
+                    f"⚠️ {html_escape(file_path.name)} — слишком большой (> {settings.max_upload_mb} MB)"
                 )
             else:
                 valid_files.append((file_path, size))
         except Exception as e:
             logger.error(f"Failed to stat file {file_path}: {e}")
-            warnings.append(f"⚠️ {file_path.name} — ошибка доступа")
+            warnings.append(f"⚠️ {html_escape(file_path.name)} — ошибка доступа")
 
-    lines = ["📎 <b>Созданные файлы:</b>\n"]
+    lines = ["📎 <b>Файлы (новые и изменённые):</b>\n"]
     for fp, size in valid_files[:30]:
-        lines.append(f"  • <code>{fp.name}</code>  ({_human_size(size)})")
+        lines.append(f"  • <code>{html_escape(fp.name)}</code>  ({_human_size(size)})")
     if len(valid_files) > 30:
         lines.append(f"  ... и ещё {len(valid_files) - 30} — см. кнопки ниже")
     for w in warnings:
@@ -718,7 +718,7 @@ async def send_created_files(update: Update, created_files):
     )
 
 
-async def send_tool_activity_log(update: Update, tool_actions):
+async def send_tool_activity_log(update: Update, tool_actions, skip=()):
     """Send a compact summary of tools Claude used during execution."""
     if not tool_actions:
         return
@@ -755,7 +755,8 @@ async def send_tool_activity_log(update: Update, tool_actions):
     msg = msg.encode('utf-8', errors='replace').decode('utf-8')
 
     set_id = _register_file_set(
-        _sendable(update, _files_from_actions(tool_actions)), update.effective_user.id
+        [f for f in _sendable(update, _files_from_actions(tool_actions)) if f not in set(skip)],
+        update.effective_user.id
     )
     keyboard = _build_file_keyboard(set_id, page=0) if set_id else None
 
@@ -1365,7 +1366,10 @@ async def _handle_claude_request_locked(
                 await _reply_with_retry(update.message, "🛑 Выполнение остановлено.")
             return
 
-        session.add_message("assistant", response.text)  # сообщение пользователя записано в начале
+        # файлы хода — в историю: веб покажет их в сообщении и в панели «Файлы диалога»
+        turn_files = [str(f) for f in _sendable(update, response.created_files)]
+        session.add_message("assistant", response.text,  # сообщение пользователя записано в начале
+                            {"files": turn_files} if turn_files else None)
         session.extra["tg_synced"] = len(session.messages)
         session_manager.save_session(session)
 
@@ -1378,7 +1382,7 @@ async def _handle_claude_request_locked(
             await _reply_with_retry(update.message, empty_response_text)
 
         await send_created_files(update, response.created_files)
-        await send_tool_activity_log(update, response.tool_actions)
+        await send_tool_activity_log(update, response.tool_actions, skip=response.created_files)
         logger.info("_handle_claude_request complete")
     finally:
         _guest_runs.pop(id(stop_event), None)
