@@ -357,9 +357,12 @@ class Conversation:
 
         async def later():
             await asyncio.sleep(settings.web_idle_seconds)
-            if self.state == "idle" and not self.pending:
-                logger.info(f"Web: closing idle CLI for {self.sid}")
-                await self.close()
+            # под _starting: иначе send(), пришедший, пока close() ждёт выхода процесса,
+            # увидит его «живым», напишет в закрытый stdin и получит ложное «упал посреди ответа»
+            async with self._starting:
+                if self.state == "idle" and not self.pending:
+                    logger.info(f"Web: closing idle CLI for {self.sid}")
+                    await self.close()
         self._idle_task = asyncio.create_task(later())
 
     # --- разбор событий CLI ---

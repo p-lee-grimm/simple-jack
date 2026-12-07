@@ -116,6 +116,8 @@ async def _reply_with_retry(message: Message, text: str, **kwargs) -> None:
         try:
             await message.reply_text(text, **kwargs)
             return
+        except BadRequest:  # подкласс NetworkError, но повтор того же текста не поможет
+            raise
         except NetworkError as e:
             if attempt < 2:
                 logger.warning(f"Network error sending reply (attempt {attempt + 1}/3): {e}, retrying...")
@@ -738,7 +740,7 @@ async def send_tool_activity_log(update: Update, tool_actions):
         summary = action.summary
         if len(summary) > 60:
             summary = summary[:57] + "..."
-        lines.append(f"  {icon} <code>{action.tool_name}</code>: {summary}")
+        lines.append(f"  {icon} <code>{html_escape(action.tool_name)}</code>: {html_escape(summary)}")
 
     if len(lines) > 15:
         lines = lines[:15]
