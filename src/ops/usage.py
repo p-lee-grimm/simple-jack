@@ -119,6 +119,67 @@ def guard(profile) -> Optional[str]:
     return None
 
 
+# total_cost_usd в событии result — накопительная сумма за всю сессию CLI (и через
+# --resume, и в живом процессе веба), а не цена хода. В строку пишем разницу с прошлой
+# суммой этой сессии ("cost"), саму сумму — в "cost_total". Ключ — session_id; у старых
+# строк его нет, для них ключ (кто, откуда, модель).
+def _cost_key(row: Dict[str, Any]) -> str:
+    return row.get("sid") or f"{row.get('user')}|{row.get('source')}|{row.get('model')}"
+
+
+def _apply_total(last: Dict[str, float], row: Dict[str, Any], total: float) -> None:
+    key = _cost_key(row)
+    prev = last.get(key)
+    if prev is None:  # первая строка с session_id у сессии, начатой до перехода
+        prev = last.get(f"{row.get('user')}|{row.get('source')}|{row.get('model')}", 0.0)
+    # сумма меньше прошлой — сессия началась заново (новый процесс без истории)
+    row["cost"] = round(total - prev if total >= prev else total, 5)
+    row["cost_total"] = round(total, 5)
+    if total > 0:  # пустой прерванный ход (всё по нулям) не сбивает отсчёт
+        last[key] = total
+
+
+def _load_cost_state() -> Dict[str, float]:
+    """Последние суммы по сессиям из лога; заодно чинит строки старого формата
+    (без cost_total: в cost лежит накопительная сумма) — и при первом запуске
+    нового кода, и если старый процесс успел дописать такие строки."""
+    last: Dict[str, float] = {}
+    try:
+        lines = _LOG.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return last
+    rows, fixed = [], 0
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            rows.append(line)
+            continue
+        if "cost_total" in r:
+            if r["cost_total"] > 0:
+                last[_cost_key(r)] = r["cost_total"]
+        else:
+            _apply_total(last, r, float(r.get("cost") or 0))
+            fixed += 1
+        rows.append(json.dumps(r, ensure_ascii=False) if isinstance(r, dict) else r)
+    if fixed:
+        backup = _LOG.with_name(f"usage.jsonl.bak-{int(time.time())}")
+        backup.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp = _LOG.with_suffix(".tmp")
+        tmp.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        tmp.replace(_LOG)
+        logger.info(f"usage.jsonl: {fixed} строк переведены с накопительной стоимости на стоимость хода "
+                    f"(копия — {backup.name})")
+    return last
+
+
+try:
+    _last_cost = _load_cost_state()
+except Exception as e:
+    logger.warning(f"Usage cost state load failed: {e}")
+    _last_cost = {}
+
+
 def record_turn(user_id: int, username: str, source: str, result: Dict[str, Any],
                 model: Optional[str]) -> None:
     """Из события result одного хода CLI."""
@@ -129,9 +190,11 @@ def record_turn(user_id: int, username: str, source: str, result: Dict[str, Any]
         "model": models[0] if models else (model or "default"),
         "in": u.get("input_tokens", 0), "out": u.get("output_tokens", 0),
         "cache_w": u.get("cache_creation_input_tokens", 0), "cache_r": u.get("cache_read_input_tokens", 0),
-        "cost": round(float(result.get("total_cost_usd") or 0), 5),
         "ms": result.get("duration_ms"),
     }
+    if result.get("session_id"):
+        row["sid"] = result["session_id"]
+    _apply_total(_last_cost, row, float(result.get("total_cost_usd") or 0))
     try:
         with open(_LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
