@@ -9,6 +9,9 @@ class Settings(BaseSettings):
 
     telegram_bot_token: str
     allowed_username: str
+    # Владелец опознаётся только по числовому id: ник можно сменить или
+    # освободить, и его займёт кто-то другой
+    allowed_user_id: int
     claude_cli_path: str
     workspace_dir: str
     data_dir: str
@@ -18,6 +21,9 @@ class Settings(BaseSettings):
     # Claude у гостя запускается через sudo -u unix_user со всеми инструментами;
     # за пределы папки его не пускают права ОС (см. src/bot/users.py).
     guest_users: str = ""
+    # Числовые id гостей из GUEST_USERS: "tg_username:id", через запятую.
+    # Гость с известным id пускается только по нему; ник — запасной путь для тех, чей id не указан
+    guest_user_ids: str = ""
     # Копия CLI вне /home/admin — гостевой unix-пользователь туда не дотягивается
     guest_claude_cli_path: str = "/opt/claude/claude"
     # Root-овый скрипт рядом с CLI: берёт токен из ~/.config/claude-bot/oauth-token

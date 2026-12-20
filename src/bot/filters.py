@@ -15,7 +15,7 @@ class OwnerFilter(filters.MessageFilter):
     """Only the owner (e.g. /login re-authorizes the CLI for everyone)."""
 
     def filter(self, message):
-        return bool(message.from_user) and is_owner(message.from_user.username)
+        return bool(message.from_user) and is_owner(message.from_user.id)
 
 
 allowed_user_filter = AllowedUserFilter()

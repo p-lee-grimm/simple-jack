@@ -69,6 +69,7 @@ Contents of `.env`:
 ```env
 TELEGRAM_BOT_TOKEN=your_bot_token_here
 ALLOWED_USERNAME=your_telegram_username
+ALLOWED_USER_ID=123456789
 CLAUDE_CLI_PATH=/home/YOUR_USERNAME/.local/bin/claude
 WORKSPACE_DIR=/home/YOUR_USERNAME/claude-telegram-bot/workspace
 DATA_DIR=/home/YOUR_USERNAME/claude-telegram-bot/data
@@ -143,7 +144,8 @@ tail -f ~/claude-telegram-bot/data/logs/bot.log
 
 The `.env` file contains:
 - `TELEGRAM_BOT_TOKEN` - Telegram bot token
-- `ALLOWED_USERNAME` - allowed username
+- `ALLOWED_USERNAME` - owner's username (display and session key only)
+- `ALLOWED_USER_ID` - owner's numeric Telegram id; the owner is recognised by it alone
 - `CLAUDE_CLI_PATH` - path to Claude CLI
 - `WORKSPACE_DIR` - working directory
 - `DATA_DIR` - data directory
@@ -194,7 +196,8 @@ The `.env` file contains:
 ## Гости
 
 `GUEST_USERS=tg_username:unix_user:/home/unix_user/workspace` в `.env` пускает в бота
-ещё людей. У гостя Claude запускается через `sudo -u unix_user` со всеми инструментами
+ещё людей. Их числовые id — в `GUEST_USER_IDS=tg_username:id,...`: гость с известным id
+пускается только по нему, а не по нику (освободившийся ник может занять чужой). У гостя Claude запускается через `sudo -u unix_user` со всеми инструментами
 (`--dangerously-skip-permissions`), а за пределы папки его не пускают права ОС:
 
 ```

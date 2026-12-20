@@ -931,7 +931,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/otp - код для входа в веб-интерфейс\n"
         "/connect - подключить Notion и другие сервисы"
     )
-    if is_owner(update.effective_user.username):
+    if is_owner(update.effective_user.id):
         welcome_message += "\n/login - заново войти в Claude\n/usage - расход подписки"
     await update.message.reply_text(welcome_message)
 
@@ -958,7 +958,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/connect — подключения: Notion и другие сервисы\n"
         "/help — эта справка"
     )
-    if is_owner(update.effective_user.username):
+    if is_owner(update.effective_user.id):
         help_message += ("\n/login — заново войти в Claude (если истекла авторизация)"
                          "\n/usage — расход подписки по людям"
                          "\n/monitor_here — (в группе) слать сюда технические сообщения")
@@ -1578,7 +1578,7 @@ async def cancel_login_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def login_code_handler(update: Update) -> bool:
     """Treat the message as an OAuth code if a login is pending. Returns True if handled."""
-    if not login_flow.awaiting_code or not is_owner(update.effective_user.username):
+    if not login_flow.awaiting_code or not is_owner(update.effective_user.id):
         return False
     await update.message.chat.send_action("typing")
     ok, detail = await login_flow.submit(update.message.text)

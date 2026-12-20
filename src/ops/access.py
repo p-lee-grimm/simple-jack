@@ -111,7 +111,7 @@ def _unix_name(req) -> str:
 
 async def decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if not users.is_owner(q.from_user.username):
+    if not users.is_owner(q.from_user.id):
         await q.answer("Решает только владелец.", show_alert=True)
         return
     _, verdict, rid = q.data.split("_", 2)

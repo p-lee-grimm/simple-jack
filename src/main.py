@@ -47,7 +47,7 @@ from src.bot.handlers import (
 )
 from src.bot.filters import allowed_user_filter, owner_filter
 from src.bot.users import all_usernames, sync_guest_tokens
-from src.ops import access, monitor
+from src.ops import access, monitor, sia
 from src.ops.background import start_background
 from src.utils.logger import setup_logger
 
@@ -147,6 +147,8 @@ def main():
     # /otp от незнакомца — заявка на доступ в чат мониторинга
     application.add_handler(CommandHandler("otp", access.unknown_otp, filters=private & ~allowed_user_filter))
     application.add_handler(CallbackQueryHandler(access.decision, pattern="^acc_"))
+    # Заявки на вход в кабинет группы (/home/admin/sia) — кнопки шлёт сам кабинет
+    application.add_handler(CallbackQueryHandler(sia.decision, pattern="^sia_"))
     application.add_handler(CallbackQueryHandler(otp_new_callback, pattern="^otp_new$"))
 
     # Register callback query handlers (for inline buttons)
@@ -201,7 +203,11 @@ def main():
 
     # Незнакомец написал что угодно в личку (мама не знает про /otp и у неё нет ника) —
     # тоже заявка на доступ. Последним: свои сюда не попадают.
-    application.add_handler(MessageHandler(private & ~allowed_user_filter, access.unknown_otp))
+    # Служебные сообщения — не заявка: бот общий с входом на сайт simplejack, и
+    # виджет «Войти через Telegram» (request-access=write) шлёт боту служебное
+    # write_access_allowed от каждого, кто впервые залогинился в любом приложении.
+    application.add_handler(MessageHandler(
+        private & ~allowed_user_filter & ~filters.StatusUpdate.ALL, access.unknown_otp))
 
     logger.info("Bot initialized, starting polling...")
 

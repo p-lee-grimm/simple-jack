@@ -70,9 +70,20 @@ _GUESTS = _parse_guests(settings.guest_users)
 # Гости, одобренные кнопкой в чате мониторинга (src/ops/access.py), — в
 # data/guests.json, чтобы не трогать .env и не перезапускать бота.
 _GUESTS_FILE = Path(settings.data_dir) / "guests.json"
-# Гости из guests.json по числовому id Telegram: у кого нет ника, только так;
-# у кого есть — тоже, чтобы смена или удаление ника не закрыли доступ
+# Гости по числовому id Telegram (из guests.json и GUEST_USER_IDS). Кто здесь есть,
+# пускается только по id: ник можно сменить, освободившийся займёт чужой человек
 _BY_ID: Dict[int, UserProfile] = {}
+
+
+def _load_env_guest_ids() -> None:
+    for item in filter(None, (s.strip() for s in settings.guest_user_ids.split(","))):
+        username, user_id = item.rsplit(":", 1)
+        profile = _GUESTS.get(username.lstrip("@"))
+        if profile is not None:
+            _BY_ID[int(user_id)] = profile
+
+
+_load_env_guest_ids()
 
 
 def _load_dynamic_guests() -> None:
@@ -112,13 +123,19 @@ _load_dynamic_guests()
 
 
 def get_profile(username: Optional[str], user_id: Optional[int] = None) -> Optional[UserProfile]:
-    """По нику, а без ника (или для гостей из guests.json) — по числовому id."""
-    if username and username == _OWNER.username:
-        return _OWNER
-    if username and username in _GUESTS:
-        return _GUESTS[username]
+    """По числовому id Telegram. Ник — только запасной путь для гостя, чей id не
+    записан: владельца и гостей с известным id по нику не пускаем никогда."""
     if user_id is not None:
-        return _BY_ID.get(int(user_id)) or _GUESTS.get(f"id:{user_id}")
+        uid = int(user_id)
+        if uid == settings.allowed_user_id:
+            return _OWNER
+        profile = _BY_ID.get(uid) or _GUESTS.get(f"id:{uid}")
+        if profile is not None:
+            return profile
+    if username and username in _GUESTS:
+        profile = _GUESTS[username]
+        if not any(p is profile for p in _BY_ID.values()):
+            return profile
     return None
 
 
@@ -131,8 +148,8 @@ def is_allowed(username: Optional[str], user_id: Optional[int] = None) -> bool:
     return get_profile(username, user_id) is not None
 
 
-def is_owner(username: Optional[str]) -> bool:
-    return username is not None and username == _OWNER.username
+def is_owner(user_id: Optional[int]) -> bool:
+    return user_id is not None and int(user_id) == settings.allowed_user_id
 
 
 def all_usernames() -> list:
