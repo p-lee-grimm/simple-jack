@@ -383,7 +383,7 @@ class Conversation:
 
     def _last_text_block(self) -> Dict[str, Any]:
         if not self.blocks or self.blocks[-1]["type"] != "text":
-            self.blocks.append({"type": "text", "text": ""})
+            self.blocks.append({"type": "text", "text": "", "ts": time.time()})
         return self.blocks[-1]
 
     async def _handle(self, ev: Dict[str, Any]) -> None:
@@ -426,7 +426,7 @@ class Conversation:
                     self._delta_seen = False
                 elif b.get("type") == "tool_use":
                     name, inp = b.get("name", ""), b.get("input", {}) or {}
-                    block = {"type": "tool", "id": b.get("id"), "name": name,
+                    block = {"type": "tool", "id": b.get("id"), "name": name, "ts": time.time(),
                              "summary": tool_summary(name, inp), "detail": tool_detail(name, inp)}
                     self.blocks.append(block)
                     p = None
@@ -450,12 +450,14 @@ class Conversation:
                     if isinstance(b, dict) and b.get("type") == "tool_result":
                         tid = b.get("tool_use_id")
                         res = _result_text(b.get("content"))
+                        end = time.time()
                         for blk in self.blocks:
                             if blk.get("id") == tid:
                                 blk["result"] = res
                                 blk["is_error"] = bool(b.get("is_error"))
+                                blk["end"] = end
                         self._emit({"type": "tool_result", "id": tid, "result": res,
-                                    "is_error": bool(b.get("is_error"))})
+                                    "is_error": bool(b.get("is_error")), "end": end})
                         self._set_activity("Думает…")
             return
 

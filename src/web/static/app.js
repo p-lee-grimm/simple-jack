@@ -227,6 +227,47 @@ async function refreshConvs() {
   renderConvs();
 }
 
+// ---------- время ----------
+// ts сообщений — ISO без пояса во времени сервера (UTC); ts блоков — секунды epoch
+
+function parseTs(ts) {
+  if (ts == null || ts === '') return null;
+  const d = typeof ts === 'number' ? new Date(ts * 1000)
+    : new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(ts) ? ts : ts + 'Z');
+  return isNaN(d) ? null : d;
+}
+
+// «14:05» сегодня, «вчера 14:05», «19 дек 14:05»
+function clock(d) {
+  const t = d.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+  const day = new Date(d); day.setHours(0, 0, 0, 0);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const days = Math.round((today - day) / 86400000);
+  if (days === 0) return t;
+  if (days === 1) return 'вчера ' + t;
+  return d.toLocaleDateString('ru', { day: 'numeric', month: 'short' }).replace('.', '') + ' ' + t;
+}
+
+function fullTime(d) {
+  return d.toLocaleString('ru', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function spanText(sec) {
+  sec = Math.round(sec);
+  if (sec < 60) return `${sec} с`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  return `${Math.floor(sec / 3600)} ч ${Math.floor(sec % 3600 / 60)} мин`;
+}
+
+function timeEl(ts, cls) {
+  const d = parseTs(ts);
+  if (!d) return null;
+  const el = h('time', cls, clock(d));
+  el.dateTime = d.toISOString();
+  el.title = fullTime(d);
+  return el;
+}
+
 function relTime(iso) {
   const d = new Date(iso);
   const diff = (Date.now() - d.getTime()) / 1000;
@@ -415,7 +456,7 @@ function handleEvent(ev) {
     case 'delta': {
       const el = ensureLiveEl();
       let last = st.live[st.live.length - 1];
-      if (!last || last.type !== 'text') { last = { type: 'text', text: '' }; st.live.push(last); }
+      if (!last || last.type !== 'text') { last = { type: 'text', text: '', ts: Date.now() / 1000 }; st.live.push(last); }
       last.text += ev.text;
       scheduleLiveRender(el);
       break;
@@ -426,7 +467,7 @@ function handleEvent(ev) {
       break;
     case 'tool_result': {
       const b = st.live.find((x) => x.id === ev.id);
-      if (b) { b.result = ev.result; b.is_error = ev.is_error; renderLive(ensureLiveEl()); }
+      if (b) { b.result = ev.result; b.is_error = ev.is_error; b.end = ev.end; renderLive(ensureLiveEl()); }
       break;
     }
     case 'flushed': {
@@ -482,7 +523,7 @@ function renderLive(el) {
   // перерисовываем только последний текстовый блок, если структура не менялась
   const n = st.live.length;
   if (el.childElementCount === n && n && st.live[n - 1].type === 'text') {
-    el.lastElementChild.innerHTML = md(st.live[n - 1].text);
+    el.lastElementChild.replaceWith(renderBlock(st.live[n - 1]));  // со временем блока
     return;
   }
   el.textContent = '';
@@ -493,6 +534,8 @@ function renderBlock(b) {
   if (b.type === 'text') {
     const d = h('div', 'md');
     d.innerHTML = md(b.text);
+    const t = timeEl(b.ts, 'block-time');
+    if (t) d.prepend(t);
     return d;
   }
   const det = h('details', 'tool' + (b.is_error ? ' failed' : '') + (b.result === undefined ? ' running' : ''));
@@ -500,6 +543,12 @@ function renderBlock(b) {
   sum.appendChild(h('span', 'tool-icon', toolIcon(b.name)));
   sum.appendChild(h('span', 'tool-name', b.name));
   if (b.summary) sum.appendChild(h('span', 'tool-sum', b.summary));
+  const t = timeEl(b.ts, 'tool-time');
+  if (t) {
+    // долгий шаг — ещё и сколько длился
+    if (b.end && b.end - b.ts >= 5) t.textContent += ' · ' + spanText(b.end - b.ts);
+    sum.appendChild(t);
+  }
   det.appendChild(sum);
   if (b.detail) det.appendChild(h('pre', 'tool-detail', b.detail));
   if (b.result) det.appendChild(h('pre', 'tool-result', b.result));
@@ -544,6 +593,8 @@ function renderMessage(m) {
     }
     wrap.appendChild(bubble);
     const meta = h('div', 'msg-meta');
+    const t = timeEl(m.ts, 'msg-time');
+    if (t) meta.appendChild(t);
     if (m.source === 'telegram') meta.appendChild(h('span', null, '✈ из Telegram'));
     if (m.injected) meta.appendChild(h('span', null, 'дописано по ходу'));
     if (meta.childElementCount) wrap.appendChild(meta);
@@ -572,6 +623,7 @@ function renderMessage(m) {
   const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
   if (text) {
     const actions = h('div', 'msg-actions');
+    if (!blocks.some((b) => b.ts)) { const t = timeEl(m.ts, 'msg-time'); if (t) actions.appendChild(t); }
     const copy = h('button', 'btn-ghost small', 'Копировать');
     copy.type = 'button';
     copy.addEventListener('click', () => copyText(text, copy));
