@@ -107,6 +107,7 @@ const st = {
   live: [],          // блоки текущего куска ответа
   liveEl: null,
   pending: new Map(),
+  suggestion: '',    // подсказка CLI, что написать дальше
   attachments: [],
   uploading: 0,
   telegramBusy: false,
@@ -377,6 +378,7 @@ function openConv(id) {
 // ---------- отрисовка диалога ----------
 
 function resetLive() {
+  st.suggestion = '';
   st.live = [];
   st.liveEl = null;
   st.pending.clear();
@@ -393,6 +395,7 @@ function applySnapshot(s) {
   for (const p of s.pending) addPending(p);
   setState(s.state, s.activity, s.started);
   setTgBusy(s.telegram_busy);
+  setSuggestion(s.suggestion);
   st.stick = true;
   scrollDown(true);
   if (st.jumpTo != null) {
@@ -441,6 +444,7 @@ function handleEvent(ev) {
     case 'resolved': removePending(ev.id); break;
     case 'state': setState(ev.state, ev.activity, ev.started); break;
     case 'activity': setActivity(ev.activity); break;
+    case 'suggestion': setSuggestion(ev.text); break;
     case 'tg_busy': setTgBusy(ev.value, ev.started); if (!ev.value) loadFiles(); break;
     case 'error': insertBeforeTyping(h('div', 'notice error', ev.text)); break;
     case 'turn_end':
@@ -626,7 +630,7 @@ function setState(state, activity, started) {
   if (started !== undefined) st.started = started;
   const running = state === 'running';
   $('stop').hidden = !running || st.telegramBusy;
-  $('input').placeholder = running ? 'Дописать — Claude учтёт по ходу…' : 'Напиши Claude…';
+  renderSuggestion();
   const thread = $('thread');
   let typing = thread.querySelector(':scope > .typing');
   if (running) {
@@ -797,13 +801,53 @@ function autosize() {
   input.style.height = 'auto';
   input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
 }
-input.addEventListener('input', () => { autosize(); updateSend(); });
+input.addEventListener('input', () => { autosize(); updateSend(); renderSuggestion(); });
 input.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && !e.shiftKey && suggestionShown()) {
+    e.preventDefault();
+    acceptSuggestion();
+    return;
+  }
   if (e.key === 'Enter' && !e.shiftKey && !isTouch && !e.isComposing) {
     e.preventDefault();
+    if (suggestionShown() && !st.attachments.length) acceptSuggestion();  // Enter по пустому полю — отправить подсказку
     $('composer').requestSubmit();
   }
 });
+
+// ---------- подсказка продолжения (как в консольном Claude) ----------
+// CLI после ответа предлагает следующую реплику: в пустом поле она видна вместо плейсхолдера,
+// Tab — вставить, Enter по пустому полю — сразу отправить; на телефоне — кнопка «Вставить».
+
+function suggestionShown() {
+  return !!(st.suggestion && st.id && st.state !== 'running' && !st.telegramBusy && !input.value);
+}
+
+function setSuggestion(text) {
+  st.suggestion = text || '';
+  renderSuggestion();
+}
+
+function renderSuggestion() {
+  const show = suggestionShown();
+  input.placeholder = show ? st.suggestion
+    : st.state === 'running' ? 'Дописать — Claude учтёт по ходу…' : 'Напиши Claude…';
+  input.classList.toggle('suggesting', show);
+  $('suggest').hidden = !show;
+}
+
+function acceptSuggestion() {
+  input.value = st.suggestion;
+  autosize();
+  updateSend();
+  renderSuggestion();
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+$('suggest').textContent = isTouch ? '↪ Вставить' : 'Tab — вставить';
+$('suggest').title = isTouch ? 'Вставить подсказку в поле' : 'Tab — вставить в поле, Enter — сразу отправить';
+$('suggest').addEventListener('click', acceptSuggestion);
 
 function updateSend() {
   const has = input.value.trim() || st.attachments.length;
@@ -1220,6 +1264,34 @@ $('logout').addEventListener('click', async () => {
 // ---------- боковая панель, прокрутка, тосты ----------
 
 function closeSidebar() { document.body.classList.remove('sidebar-open'); }
+
+// Ширина панели диалогов (на компьютере): тянуть за правый край, двойной щелчок — как было
+(function sidebarResizer() {
+  const KEY = 'sidebarWidth';
+  const root = document.documentElement;
+  const clamp = (w) => Math.round(Math.max(200, Math.min(w, 600, window.innerWidth * 0.6)));
+  const saved = parseInt(localStorage.getItem(KEY), 10);
+  if (saved) root.style.setProperty('--side-w', clamp(saved) + 'px');
+  const handle = $('side-resizer');
+  const side = $('sidebar');
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    document.body.classList.add('resizing');
+    const left = side.getBoundingClientRect().left;
+    const move = (ev) => root.style.setProperty('--side-w', clamp(ev.clientX - left) + 'px');
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      document.body.classList.remove('resizing');
+      localStorage.setItem(KEY, parseInt(side.getBoundingClientRect().width, 10));
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up, { once: true });
+    handle.addEventListener('pointercancel', up, { once: true });
+  });
+  handle.addEventListener('dblclick', () => { root.style.removeProperty('--side-w'); localStorage.removeItem(KEY); });
+})();
 $('sidebar-open').addEventListener('click', () => document.body.classList.add('sidebar-open'));
 $('sidebar-close').addEventListener('click', closeSidebar);
 $('scrim').addEventListener('click', closeSidebar);

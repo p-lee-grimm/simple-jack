@@ -14,7 +14,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Claude">
 <script src="static/theme.js?v=1"></script>
-<link rel="stylesheet" href="static/style.css?v=12">
+<link rel="stylesheet" href="static/style.css?v=13">
 </head>
 <body>
 
@@ -54,6 +54,7 @@
       <span class="who" id="who"></span>
       <button type="button" class="btn-ghost small" id="logout">Выйти</button>
     </div>
+    <div class="side-resizer" id="side-resizer" title="Потяни, чтобы изменить ширину. Двойной щелчок — как было"></div>
   </aside>
   <div class="scrim" id="scrim"></div>
 
@@ -95,6 +96,7 @@
           <button type="button" class="icon-btn mic" id="mic" title="Надиктовать" hidden>🎤</button>
           <select id="model" title="Модель"></select>
           <select id="effort" title="Effort"></select>
+          <button type="button" class="suggest-btn" id="suggest" hidden></button>
           <span class="spacer"></span>
           <button type="button" class="stop-btn" id="stop" hidden title="Остановить">■</button>
           <button type="submit" class="send-btn" id="send" title="Отправить">↑</button>
@@ -139,7 +141,7 @@
   </div>
 </div>
 
-<script src="static/app.js?v=15"></script>
+<script src="static/app.js?v=16"></script>
 <script src="static/usage.js?v=4"></script>
 </body>
 </html>

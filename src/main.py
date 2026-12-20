@@ -28,6 +28,9 @@ from src.bot.handlers import (
     cancel_login_command,
     model_command,
     effort_command,
+    settings_command,
+    settings_button_callback,
+    actions_expand_callback,
     otp_command,
     otp_new_callback,
     connect_command,
@@ -53,6 +56,16 @@ from src.utils.logger import setup_logger
 
 
 logger = setup_logger(__name__)
+
+BOT_COMMANDS = [
+    ("start", "показать приветственное сообщение"),
+    ("help", "справка"),
+    ("reset", "начать новый диалог"),
+    ("switch", "список сессий / переключиться"),
+    ("settings", "настройки: модель, effort, что присылать"),
+    ("otp", "код для входа в веб-интерфейс"),
+    ("connect", "подключить Notion и другие сервисы"),
+]
 
 
 def main():
@@ -89,6 +102,10 @@ def main():
     logger.info(f"Max incoming file size: {settings.max_download_mb} MB")
     async def _post_init(app):
         monitor.set_app(app)
+        try:  # меню «/» в Telegram — раньше задавалось в BotFather
+            await app.bot.set_my_commands(BOT_COMMANDS)
+        except Exception as e:
+            logger.warning(f"set_my_commands failed: {e}")
         if settings.web_enabled:
             # веб-интерфейс живёт в том же event loop: общие сессии и блокировки без IPC
             from src.web import server as web_server
@@ -140,6 +157,9 @@ def main():
     application.add_handler(
         CommandHandler("effort", effort_command, filters=allowed)
     )
+    application.add_handler(
+        CommandHandler("settings", settings_command, filters=allowed)
+    )
 
     # Чат мониторинга назначает владелец — прямо в этом чате
     application.add_handler(CommandHandler("monitor_here", monitor_here_command, filters=owner_filter))
@@ -172,6 +192,12 @@ def main():
     )
     application.add_handler(
         CallbackQueryHandler(pref_button_callback, pattern="^pref_")
+    )
+    application.add_handler(
+        CallbackQueryHandler(settings_button_callback, pattern="^set_")
+    )
+    application.add_handler(
+        CallbackQueryHandler(actions_expand_callback, pattern="^act_")
     )
 
     # Register message handlers (with user filter)

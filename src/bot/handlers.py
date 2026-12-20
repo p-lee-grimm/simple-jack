@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import uuid
+from types import SimpleNamespace
 from dataclasses import dataclass, field
 from html import escape as html_escape
 from typing import List, Dict, Any, Optional
@@ -127,13 +128,22 @@ async def _reply_with_retry(message: Message, text: str, **kwargs) -> None:
                 raise
 
 
-def create_streaming_callback(status_message: Message, stop_event: asyncio.Event):
-    """Create a callback function for streaming Claude output updates."""
+def create_streaming_callback(status_message: Message, stop_event: asyncio.Event,
+                              timer_only: bool = False):
+    """Create a callback function for streaming Claude output updates.
+
+    timer_only — настройка «Пока отвечает: только таймер»: вместо текста ответа
+    раз в минуту обновляется время.
+    """
     last_text = ""
+    started = time.monotonic()
 
     async def update_callback(text: str):
         nonlocal last_text
 
+        if timer_only:
+            minutes = int(time.monotonic() - started) // 60
+            text = f"⌛ {minutes} мин" if minutes else ""
         if text == last_text:
             return
 
@@ -677,6 +687,8 @@ def _human_size(size_bytes: int) -> str:
 
 async def send_created_files(update: Update, created_files):
     """Show a summary of created files with one download button per file."""
+    if tg_pref(update.effective_user.id, "tg_files") == "off":
+        return
     created_files = _sendable(update, created_files)
     if not created_files:
         return
@@ -718,9 +730,30 @@ async def send_created_files(update: Update, created_files):
     )
 
 
+# Свёрнутые списки действий: id -> (полный текст, клавиатура файлов, user_id, created_at)
+_collapsed_logs: Dict[str, tuple] = {}
+
+
+def _prune_collapsed() -> None:
+    cutoff = time.monotonic() - _DOWNLOAD_TTL_SECONDS
+    for k in [k for k, v in _collapsed_logs.items() if v[3] < cutoff]:
+        del _collapsed_logs[k]
+
+
+def _plural_actions(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} действие"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} действия"
+    return f"{n} действий"
+
+
 async def send_tool_activity_log(update: Update, tool_actions, skip=()):
     """Send a compact summary of tools Claude used during execution."""
     if not tool_actions:
+        return
+    mode = tg_pref(update.effective_user.id, "tg_actions")
+    if mode == "off":
         return
 
     # Group by tool name, deduplicate
@@ -760,12 +793,35 @@ async def send_tool_activity_log(update: Update, tool_actions, skip=()):
     )
     keyboard = _build_file_keyboard(set_id, page=0) if set_id else None
 
+    if mode == "short":
+        _prune_collapsed()
+        log_id = str(uuid.uuid4())[:8]
+        _collapsed_logs[log_id] = (msg, keyboard, update.effective_user.id, time.monotonic())
+        msg = f"📝 {_plural_actions(len(tool_actions))}"
+        show = [InlineKeyboardButton("Показать", callback_data=f"act_{log_id}")]
+        keyboard = InlineKeyboardMarkup([show] + list(keyboard.inline_keyboard if keyboard else []))
+
     try:
         await _reply_with_retry(
             update.message, msg, parse_mode="HTML", reply_markup=keyboard
         )
     except (BadRequest, Exception) as e:
         logger.warning(f"Failed to send tool activity log: {e}")
+
+
+async def actions_expand_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """«Показать» под свёрнутым списком действий: act_<id>."""
+    query = update.callback_query
+    entry = _collapsed_logs.get(query.data[len("act_"):])
+    if entry is None or entry[2] != query.from_user.id:
+        await query.answer("⚠️ Список устарел.", show_alert=True)
+        return
+    await query.answer()
+    text, keyboard, _, _ = entry
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+    except BadRequest as e:
+        logger.warning(f"Failed to expand actions log: {e}")
 
 
 def _files_from_actions(tool_actions) -> List:
@@ -926,8 +982,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/help - справка\n"
         "/reset - начать новый диалог\n"
         "/switch - список сессий / переключение\n"
-        "/model - выбрать модель (fable, opus, sonnet, haiku)\n"
-        "/effort - насколько тщательно думать\n"
+        "/settings - настройки: модель, effort, что присылать после ответа\n"
         "/otp - код для входа в веб-интерфейс\n"
         "/connect - подключить Notion и другие сервисы"
     )
@@ -952,8 +1007,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/reset — новый диалог (старая сессия сохраняется)\n"
         "/switch — список сессий\n"
         "/switch <code>&lt;id&gt;</code> — переключиться на сессию\n"
-        "/model — модель: fable, opus, sonnet, haiku\n"
-        "/effort — effort: low, medium, high, xhigh, max\n"
+        "/settings — настройки: модель, effort, список действий, файлы, расшифровка голосовых\n"
+        "/model, /effort — быстро сменить модель или effort\n"
         "/otp — код для входа в веб-интерфейс (те же диалоги в браузере)\n"
         "/connect — подключения: Notion и другие сервисы\n"
         "/help — эта справка"
@@ -987,7 +1042,97 @@ def _choice_view(user_id: int, key: str):
         "✅ по умолчанию" if current is None else "по умолчанию",
         callback_data=f"pref_{key}_default",
     )])
+    rows.append([InlineKeyboardButton("⬅️ Все настройки", callback_data="set_menu")])
     return text, InlineKeyboardMarkup(rows)
+
+
+# /settings — что бот присылает в Telegram. Ключ в prefs -> (заголовок, [(значение, подпись)]);
+# первое значение — по умолчанию, в prefs его не храним.
+_TG_PREFS = {
+    "tg_progress": ("⏳ Пока отвечает", [("text", "текст по ходу"), ("timer", "только таймер")]),
+    "tg_actions": ("📝 Действия после ответа", [
+        ("full", "списком"), ("short", "свёрнуто"), ("off", "не присылать")]),
+    "tg_files": ("📎 Файлы хода", [("on", "отдельным сообщением"), ("off", "не присылать")]),
+    "tg_voice": ("🎤 Расшифровка голосовых", [("on", "показывать"), ("off", "не показывать")]),
+}
+
+_TG_PREFS_HELP = (
+    "<b>Пока отвечает</b> — показывать ли текст ответа по мере написания "
+    "или только «⏳ Обрабатываю» со временем.\n"
+    "<b>Действия</b> — что Claude делал: читал, правил файлы, запускал команды. "
+    "«Свёрнуто» — одна строка с кнопкой «Показать».\n"
+    "<b>Файлы хода</b> — созданные и изменённые файлы с кнопками скачать. "
+    "Если выключить, кнопки файлов останутся под списком действий.\n"
+    "<b>Расшифровка голосовых</b> — бот повторяет, что расслышал, чтобы было видно ошибки."
+)
+
+
+def tg_pref(user_id: int, key: str) -> str:
+    options = [v for v, _ in _TG_PREFS[key][1]]
+    value = session_manager.load_prefs(user_id).get(key)
+    return value if value in options else options[0]
+
+
+def _settings_view(user_id: int):
+    prefs = session_manager.load_prefs(user_id)
+    model = prefs.get("model") or "по умолчанию"
+    effort = prefs.get("effort") or "по умолчанию"
+    rows = [[
+        InlineKeyboardButton(f"🧠 Модель: {model}", callback_data="set_open_model"),
+        InlineKeyboardButton(f"💭 Effort: {effort}", callback_data="set_open_effort"),
+    ]]
+    for key, (title, options) in _TG_PREFS.items():
+        current = tg_pref(user_id, key)
+        label = dict(options)[current]
+        # кнопка листает варианты по кругу
+        rows.append([InlineKeyboardButton(f"{title}: {label}", callback_data=f"set_cycle_{key}")])
+    rows.append([
+        InlineKeyboardButton("🆕 Новый диалог", callback_data="set_do_reset"),
+        InlineKeyboardButton("🗂 Диалоги", callback_data="set_do_switch"),
+    ])
+    rows.append([InlineKeyboardButton("🔌 Подключения", callback_data="set_do_connect")])
+    text = "⚙️ <b>Настройки</b>\n\nНажмите на пункт, чтобы поменять.\n\n" + _TG_PREFS_HELP
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /settings."""
+    text, keyboard = _settings_view(update.effective_user.id)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def settings_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопки /settings: set_menu, set_open_<model|effort>, set_cycle_<key>."""
+    query = update.callback_query
+    if not is_allowed(query.from_user.username, query.from_user.id):
+        await query.answer("⛔ Доступ запрещён.")
+        return
+    user_id = query.from_user.id
+    data = query.data
+    if data.startswith("set_do_"):
+        # те же команды, что /reset, /switch, /connect — ответ отдельным сообщением
+        command = {"set_do_reset": reset_command, "set_do_switch": switch_command,
+                   "set_do_connect": connect_command}.get(data)
+        await query.answer()
+        if command:
+            fake = SimpleNamespace(message=query.message, effective_user=query.from_user)
+            await command(fake, SimpleNamespace(args=[]))
+        return
+    if data.startswith("set_open_") and data[len("set_open_"):] in _CHOICES:
+        text, keyboard = _choice_view(user_id, data[len("set_open_"):])
+    elif data.startswith("set_cycle_") and data[len("set_cycle_"):] in _TG_PREFS:
+        key = data[len("set_cycle_"):]
+        options = [v for v, _ in _TG_PREFS[key][1]]
+        nxt = options[(options.index(tg_pref(user_id, key)) + 1) % len(options)]
+        session_manager.set_pref(user_id, key, None if nxt == options[0] else nxt)
+        text, keyboard = _settings_view(user_id)
+    else:
+        text, keyboard = _settings_view(user_id)
+    await query.answer()
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+    except BadRequest:
+        pass
 
 
 async def _choice_command(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
@@ -1297,7 +1442,8 @@ async def _handle_claude_request_locked(
     profile = get_profile(update.effective_user.username, update.effective_user.id)
     prefs = session_manager.load_prefs(user_id)
 
-    streaming_callback = create_streaming_callback(status_message, stop_event)
+    streaming_callback = create_streaming_callback(
+        status_message, stop_event, timer_only=tg_pref(user_id, "tg_progress") == "timer")
     permission_callback = create_permission_callback(
         update.message.chat,
         update.message.message_id,
@@ -1382,7 +1528,10 @@ async def _handle_claude_request_locked(
             await _reply_with_retry(update.message, empty_response_text)
 
         await send_created_files(update, response.created_files)
-        await send_tool_activity_log(update, response.tool_actions, skip=response.created_files)
+        # без отдельного списка файлов их кнопки остаются хотя бы под действиями
+        files_shown = tg_pref(user_id, "tg_files") != "off"
+        await send_tool_activity_log(update, response.tool_actions,
+                                     skip=response.created_files if files_shown else ())
         logger.info("_handle_claude_request complete")
     finally:
         _guest_runs.pop(id(stop_event), None)
@@ -1784,8 +1933,9 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await status_message.edit_text("🎤 Не расслышал слов — попробуйте ещё раз или напишите текстом.")
                 return
             # показать, что понято: если ошибся — человек увидит сразу
-            shown = text if len(text) <= 3500 else text[:3500] + "…"
-            await msg.reply_text(f"🎤 «{shown}»")
+            if tg_pref(user_id, "tg_voice") != "off":
+                shown = text if len(text) <= 3500 else text[:3500] + "…"
+                await msg.reply_text(f"🎤 «{shown}»")
             if msg.audio:
                 claude_message = f"Расшифровка аудиофайла {name}:\n\n{text}"
                 if msg.caption:

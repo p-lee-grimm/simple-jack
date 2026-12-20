@@ -135,6 +135,7 @@ class Conversation:
         self._starting = asyncio.Lock()
         self._mcp: Optional[gateway.Run] = None
         self._last_text = ""
+        self.suggestion = ""  # подсказка CLI, что написать дальше (--prompt-suggestions)
         self.last_used = time.time()
 
     # --- рассылка ---
@@ -155,6 +156,11 @@ class Conversation:
         self._emit({"type": "state", "state": state, "activity": activity,
                     "started": self.turn_started})
 
+    def _set_suggestion(self, text: str) -> None:
+        if text != self.suggestion:
+            self.suggestion = text
+            self._emit({"type": "suggestion", "text": text})
+
     def _set_activity(self, activity: str) -> None:
         if activity != self.activity:
             self.activity = activity
@@ -173,6 +179,7 @@ class Conversation:
             "blocks": self.blocks,
             "pending": list(self.pending.values()),
             "telegram_busy": self.sid in busy.telegram_busy,
+            "suggestion": self.suggestion,
         }
 
     # --- история в общем файле сессии ---
@@ -233,6 +240,10 @@ class Conversation:
             if self.profile.is_owner:
                 self.approved |= session.approved_tools | session_manager.load_always_approved(self.user_id)
             cmd = _base_cmd(self.profile, want[0], want[1], live=True)
+            # Подсказка продолжения, как в консольном Claude: CLI шлёт prompt_suggestion после ответа
+            # (не раньше второго ответа в диалоге). Без CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=1 CLI
+            # их глушит, если прошлые подсказки не брали; гостям переменную ставит guest-claude.
+            cmd += ["--prompt-suggestions"]
             self._mcp = await gateway.open_run(self.user_id, self.profile, self._confirm_mcp)
             cmd += self._mcp.args
             if self.profile.is_owner:
@@ -245,6 +256,7 @@ class Conversation:
             self._stderr = []
             self.proc = await asyncio.create_subprocess_exec(
                 *cmd, cwd=str(self.profile.workspace_dir),
+                env={**os.environ, "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": "1"},
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024,
                 start_new_session=True,
@@ -474,6 +486,11 @@ class Conversation:
 
         if t == "result":
             await self._on_result(ev)
+            return
+
+        if t == "prompt_suggestion":
+            if self.state == "idle":  # пока генерировалась, человек уже мог написать сам
+                self._set_suggestion((ev.get("suggestion") or "").strip())
 
     async def _collect_changed_files(self) -> None:
         """Файлы, созданные/изменённые за ход чем угодно (и скриптом через Bash) — к файлам хода."""
@@ -597,6 +614,7 @@ class Conversation:
         content = content.strip()
         if not content:
             raise ValueError("Пустое сообщение")
+        self._set_suggestion("")
 
         await self._ensure_process()
         if self._idle_task:
@@ -706,7 +724,11 @@ busy.web_release = _release_for_telegram
 def _telegram_event(sid: str, kind: str, message: Optional[Dict[str, Any]]) -> None:
     """Бот принял сообщение в этом диалоге / ответил — показать открытым вкладкам."""
     conv = _convs.get(sid)
-    if conv is None or not conv.subscribers:
+    if conv is None:
+        return
+    if kind == "user":
+        conv._set_suggestion("")  # ответили в Telegram — подсказка устарела
+    if not conv.subscribers:
         return
     if kind == "user":
         conv._emit({"type": "user", "message": render_message(message)})
