@@ -1313,6 +1313,136 @@ $('logout').addEventListener('click', async () => {
   showLogin();
 });
 
+// ---------- просмотр картинок ----------
+// Любая ссылка на картинку из папки (api/file?path=….png) открывается не во вкладке, а в окне
+// поверх страницы; ←/→ и свайп листают картинки того же места (лента диалога или «Файлы
+// диалога»). Ctrl/⌘-клик — по-старому в новой вкладке. «Назад» на телефоне закрывает окно.
+
+const viewer = { list: [], i: 0, pushed: false };
+
+function imagePathOf(href) {
+  try {
+    const u = new URL(href, location.href);
+    if (!u.pathname.endsWith('/api/file')) return null;
+    const p = u.searchParams.get('path');
+    return p && IMG_RE.test(p) ? p : null;
+  } catch (_) { return null; }
+}
+
+document.addEventListener('click', (e) => {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = e.target.closest('a[href]');
+  if (!a || a.hasAttribute('download') || a.closest('#viewer')) return;
+  const path = imagePathOf(a.getAttribute('href'));
+  if (!path) return;
+  e.preventDefault();
+  // галерея — все картинки того же места, по порядку и без повторов
+  const scope = a.closest('#thread, #files-list') || document;
+  const list = [];
+  for (const x of scope.querySelectorAll('a[href]')) {
+    const p = !x.hasAttribute('download') && imagePathOf(x.getAttribute('href'));
+    if (p && !list.includes(p)) list.push(p);
+  }
+  openViewer(list.length ? list : [path], Math.max(0, list.indexOf(path)));
+});
+
+function openViewer(list, i) {
+  viewer.list = list;
+  $('viewer').hidden = false;
+  document.body.classList.add('viewer-open');
+  if (!viewer.pushed) { history.pushState({ viewer: true }, ''); viewer.pushed = true; }
+  showViewerImage(i);
+  $('viewer').focus({ preventScroll: true });  // клавиши — окну, без рамки фокуса на кнопке
+}
+
+function closeViewer(fromHistory) {
+  if ($('viewer').hidden) return;
+  $('viewer').hidden = true;
+  $('viewer').classList.remove('zoomed');
+  $('viewer-img').removeAttribute('src');
+  document.body.classList.remove('viewer-open');
+  if (viewer.pushed) { viewer.pushed = false; if (!fromHistory) history.back(); }
+}
+window.addEventListener('popstate', () => { if (viewer.pushed) { viewer.pushed = false; closeViewer(true); } });
+
+function showViewerImage(i) {
+  const n = viewer.list.length;
+  viewer.i = (i + n) % n;
+  const path = viewer.list[viewer.i];
+  const name = path.split('/').pop();
+  const img = $('viewer-img');
+  $('viewer').classList.remove('zoomed', 'zoomable');
+  $('viewer-error').hidden = true;
+  $('viewer-spin').hidden = false;
+  img.hidden = true;
+  img.alt = name;
+  img.onload = () => {
+    $('viewer-spin').hidden = true;
+    img.hidden = false;
+    markZoomable();
+  };
+  img.onerror = () => { $('viewer-spin').hidden = true; $('viewer-error').hidden = false; };
+  img.src = fileUrl(path);
+  $('viewer-name').textContent = name;
+  $('viewer-name').title = path;
+  $('viewer-count').textContent = n > 1 ? `${viewer.i + 1} / ${n}` : '';
+  $('viewer-open').href = fileUrl(path);
+  $('viewer-dl').href = fileUrl(path);
+  $('viewer-dl').setAttribute('download', name);
+  $('viewer-prev').hidden = $('viewer-next').hidden = n < 2;
+  for (const d of [-1, 1]) if (n > 1) new Image().src = fileUrl(viewer.list[(viewer.i + d + n) % n]);  // соседей заранее
+}
+
+// увеличивать есть смысл, только если картинка ужата под экран
+function markZoomable() {
+  const img = $('viewer-img'), v = $('viewer');
+  if (v.classList.contains('zoomed')) return;
+  v.classList.toggle('zoomable', img.naturalWidth > img.clientWidth + 1 || img.naturalHeight > img.clientHeight + 1);
+}
+window.addEventListener('resize', () => { if (!$('viewer').hidden) markZoomable(); });
+
+$('viewer-close').addEventListener('click', () => closeViewer());
+$('viewer-prev').addEventListener('click', () => showViewerImage(viewer.i - 1));
+$('viewer-next').addEventListener('click', () => showViewerImage(viewer.i + 1));
+// щелчок мимо картинки — закрыть; по картинке — крупно/вписать (к точке щелчка)
+$('viewer-stage').addEventListener('click', (e) => {
+  const img = $('viewer-img');
+  if (e.target !== img) { if (!e.target.closest('.viewer-error')) closeViewer(); return; }
+  const v = $('viewer');
+  markZoomable();
+  if (!v.classList.contains('zoomable') && !v.classList.contains('zoomed')) return;
+  const r = img.getBoundingClientRect();
+  const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+  v.classList.toggle('zoomed');
+  if (v.classList.contains('zoomed')) {
+    const stage = $('viewer-stage');
+    stage.scrollLeft = fx * img.naturalWidth - stage.clientWidth / 2;
+    stage.scrollTop = fy * img.naturalHeight - stage.clientHeight / 2;
+  }
+});
+window.addEventListener('keydown', (e) => {
+  if ($('viewer').hidden) return;
+  if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); closeViewer(); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); showViewerImage(viewer.i - 1); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); showViewerImage(viewer.i + 1); }
+}, true);
+// свайп: влево/вправо — листать, вниз — закрыть (если не увеличено)
+(function viewerSwipe() {
+  let x0 = null, y0 = 0;
+  const stage = $('viewer-stage');
+  stage.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || $('viewer').classList.contains('zoomed')) { x0 = null; return; }
+    x0 = e.touches[0].clientX; y0 = e.touches[0].clientY;
+  }, { passive: true });
+  stage.addEventListener('touchend', (e) => {
+    if (x0 === null) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    x0 = null;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5 && viewer.list.length > 1) showViewerImage(viewer.i + (dx < 0 ? 1 : -1));
+    else if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.5) closeViewer();
+  });
+})();
+
 // ---------- боковая панель, прокрутка, тосты ----------
 
 function closeSidebar() { document.body.classList.remove('sidebar-open'); }

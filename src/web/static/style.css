@@ -164,6 +164,46 @@ code { font-family: var(--mono); font-size: .88em; background: var(--code-bg); p
 }
 .side-resizer:hover::after, body.resizing .side-resizer::after { opacity: .6; }
 body.resizing { cursor: col-resize; user-select: none; }
+
+/* ---------- просмотр картинок ---------- */
+.viewer {
+  position: fixed; inset: 0; z-index: 50; background: rgba(12, 12, 11, .94); color: #f3f1ea;
+  display: flex; flex-direction: column;
+}
+.viewer[hidden] { display: none; }
+.viewer:focus { outline: none; }
+body.viewer-open { overflow: hidden; }
+.viewer-bar {
+  display: flex; align-items: center; gap: 4px; padding: 8px 10px 8px 16px;
+  padding-top: calc(8px + env(safe-area-inset-top));
+}
+.viewer-bar .icon-btn { color: #d9d6cc; text-decoration: none; }
+.viewer-bar .icon-btn:hover { background: rgba(255, 255, 255, .12); color: #fff; }
+.viewer-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.viewer-count { font-size: 13px; opacity: .7; padding: 0 8px; font-variant-numeric: tabular-nums; }
+.viewer-stage {
+  flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+  overflow: hidden; padding: 0 64px calc(16px + env(safe-area-inset-bottom));
+}
+.viewer-stage img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 4px; user-select: none; -webkit-user-drag: none; }
+.viewer.zoomable .viewer-stage img { cursor: zoom-in; }
+.viewer.zoomed .viewer-stage { display: grid; place-items: safe center; overflow: auto; padding: 0; }
+.viewer.zoomed .viewer-stage img { max-width: none; max-height: none; cursor: zoom-out; border-radius: 0; }
+.viewer-stage .spinner { position: absolute; }
+.viewer-error { opacity: .8; }
+.viewer-nav {
+  position: absolute; top: 50%; transform: translateY(-50%); width: 46px; height: 70px;
+  border: 0; border-radius: 12px; background: rgba(255, 255, 255, .08); color: #fff; font-size: 34px; line-height: 1;
+}
+.viewer-nav:hover { background: rgba(255, 255, 255, .18); }
+.viewer-nav.prev { left: 10px; }
+.viewer-nav.next { right: 10px; }
+.viewer.zoomed .viewer-nav { opacity: .35; }
+@media (max-width: 800px) {
+  .viewer-stage { padding: 0 0 calc(8px + env(safe-area-inset-bottom)); }
+  .viewer-nav { width: 36px; height: 56px; font-size: 28px; background: rgba(0, 0, 0, .35); }
+  .viewer-nav.prev { left: 4px; } .viewer-nav.next { right: 4px; }
+}
 .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .scrim { display: none; }
 

@@ -14,7 +14,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Claude">
 <script src="static/theme.js?v=1"></script>
-<link rel="stylesheet" href="static/style.css?v=14">
+<link rel="stylesheet" href="static/style.css?v=16">
 </head>
 <body>
 
@@ -141,7 +141,24 @@
   </div>
 </div>
 
-<script src="static/app.js?v=17"></script>
+<div class="viewer" id="viewer" hidden tabindex="-1" role="dialog" aria-modal="true" aria-label="Просмотр картинки">
+  <div class="viewer-bar">
+    <span class="viewer-name" id="viewer-name"></span>
+    <span class="viewer-count" id="viewer-count"></span>
+    <a class="icon-btn" id="viewer-open" target="_blank" rel="noopener" title="Открыть в новой вкладке">↗</a>
+    <a class="icon-btn" id="viewer-dl" title="Скачать">⬇</a>
+    <button type="button" class="icon-btn" id="viewer-close" title="Закрыть (Esc)">✕</button>
+  </div>
+  <div class="viewer-stage" id="viewer-stage">
+    <div class="spinner" id="viewer-spin"></div>
+    <img id="viewer-img" alt="">
+    <p class="viewer-error" id="viewer-error" hidden>Не получилось открыть картинку</p>
+  </div>
+  <button type="button" class="viewer-nav prev" id="viewer-prev" title="Предыдущая (←)">‹</button>
+  <button type="button" class="viewer-nav next" id="viewer-next" title="Следующая (→)">›</button>
+</div>
+
+<script src="static/app.js?v=19"></script>
 <script src="static/usage.js?v=4"></script>
 </body>
 </html>
